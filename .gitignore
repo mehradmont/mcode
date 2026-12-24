@@ -7,3 +7,4 @@
 *.db-wal
 /installer/version.rc
 /mcode
+!/download/*.exe

@@ -20,15 +20,15 @@ files.write("songs.json", json.pretty(songs))
 
 ## Install
 
-**[Download Mcode-Setup.exe](https://github.com/mehradmont/mcode/releases/latest/download/Mcode-Setup.exe)** (16 MB, Windows 10 or newer, 64-bit). It needs no administrator rights and nothing else has to be installed.
+**[Download Mcode-Setup.exe](https://github.com/mehradmont/mcode/raw/main/download/Mcode-Setup.exe)** (16 MB, Windows 10 or newer, 64-bit). It needs no administrator rights and nothing else has to be installed.
 
 The installer is not signed yet, so Windows may show a blue SmartScreen notice: choose "More info", then "Run anyway".
 
-For VS Code the installer adds the extension by itself. It is also available alone: [mcode-vscode.vsix](https://github.com/mehradmont/mcode/releases/latest/download/mcode-vscode.vsix).
+For VS Code the installer adds the extension by itself. It is also available alone: [mcode-vscode.vsix](https://github.com/mehradmont/mcode/raw/main/download/mcode-vscode.vsix).
 
 <div dir="rtl">
 
-**فارسی:** زبان Mcode ساده و خواناست و برنامه‌های کوچک و سریع ویندوز می‌سازد. [دانلود فایل نصب](https://github.com/mehradmont/mcode/releases/latest/download/Mcode-Setup.exe) و بعد از نصب، Mcode Studio را از منوی استارت باز کن. [آموزش فارسی](docs/guide.fa.md)
+**فارسی:** زبان Mcode ساده و خواناست و برنامه‌های کوچک و سریع ویندوز می‌سازد. [دانلود فایل نصب](https://github.com/mehradmont/mcode/raw/main/download/Mcode-Setup.exe) و بعد از نصب، Mcode Studio را از منوی استارت باز کن. [آموزش فارسی](docs/guide.fa.md)
 
 </div>
 
@@ -71,6 +71,10 @@ tools/build-installer.sh
 ```
 
 Tests: `tools/test.sh` (Linux), `tools/wintest.sh` (Windows programs under Wine), `tools/check-docs.sh` (every sample of the guides).
+
+The finished files are in `download/`, with their checksums in `SHA256SUMS.txt`.
+
+So far the Windows version was tested under Wine, not on a real Windows computer. Please report problems under Issues.
 
 ## Licence
 
