@@ -1,0 +1,41 @@
+# A JSON web service with a database.
+# Try it:  http://localhost:8080/books
+# Run the tests with: mcode test 09_web_api.mcode
+use web
+use database
+
+type NewBook
+    title: text
+    year: int
+
+func make_app(db: database.Database) -> web.App
+    db.table("books", "id integer primary key, title text not null, year int")
+    let app = web.app()
+    app.get("/", _ -> web.redirect("/books"))
+    app.get("/books", _ -> db.all("books", order: "year"))
+    app.get("/books/:id") do req
+        let book = db.find("books", int(req.param("id")))
+        return if book == none then web.not_found() else web.json(book)
+    app.post("/books") do req
+        # wrong or missing fields give the answer 400 by themselves
+        let b: NewBook = req.json()
+        let id = db.insert("books", {"title": b.title, "year": b.year})
+        return web.json(db.find("books", id), 201)
+    app.delete("/books/:id") do req
+        return {"deleted": db.delete("books", "id = ?", [int(req.param("id"))])}
+    return app
+
+test "books"
+    let app = make_app(database.open())
+    func call(method: text, path: text, body: text = "") -> web.Response = app.handle(web.Request(method, path, body: bytes(body)))
+    assert call("POST", "/books", '{"title": "Dune", "year": 1965}').status == 201
+    assert call("POST", "/books", '{"title": "No year"}').status == 400
+    assert "Dune" in text(call("GET", "/books/1").body)
+    assert call("GET", "/books/9").status == 404
+
+let db = database.open("books.db")
+let app = make_app(db)
+if db.all("books").length() == 0
+    db.insert("books", {"title": "The Little Prince", "year": 1943})
+    db.insert("books", {"title": "Dune", "year": 1965})
+app.run(8080)

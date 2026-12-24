@@ -1,0 +1,37 @@
+## Unique ids that never repeat
+
+extern func _random(n: int) -> bytes = "cr_random"
+extern func _now() -> float = "sys_now"
+
+func _format(b: bytes) -> text
+    let h = b.to_hex()
+    return "{h.slice(0, 8)}-{h.slice(8, 12)}-{h.slice(12, 16)}-{h.slice(16, 20)}-{h.slice(20)}"
+## A random id such as "3f2b8c1e-...".
+func new() -> text
+    let b = _random(16)
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    return _format(b)
+## An id that sorts by the time it was made (version 7).
+func ordered() -> text
+    let b = _random(16)
+    let t = int(_now() * 1000)
+    for i in 0..5
+        b[i] = (t >> (40 - i * 8)) & 255
+    b[6] = (b[6] & 15) | 112
+    b[8] = (b[8] & 63) | 128
+    return _format(b)
+## A short random id with letters and digits.
+func short(length: int = 10) -> text
+    let a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return [a[b & 63] for b in _random(length)].join("")
+func is_valid(id: text) -> bool
+    if id.length() != 36
+        return false
+    for i, c in id.lower()
+        if i == 8 or i == 13 or i == 18 or i == 23
+            if c != "-"
+                return false
+        else if c not in "0123456789abcdef"
+            return false
+    return true

@@ -1,0 +1,63 @@
+## Colors: hex, RGB and HSL, lighter, darker and mixing
+
+type Color(red: int, green: int, blue: int)
+    ## "#rrggbb"
+    func hex() -> text = "#{my.red:02x}{my.green:02x}{my.blue:02x}"
+    func to_text() -> text = me.hex()
+    ## The color as one number 0xRRGGBB, used by the drawing libraries.
+    func number() -> int = my.red * 65536 + my.green * 256 + my.blue
+    ## Hue 0 to 360, saturation and lightness 0 to 1.
+    func hsl() -> (float, float, float)
+        let r = my.red / 255
+        let g = my.green / 255
+        let b = my.blue / 255
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let l = (hi + lo) / 2
+        let d = hi - lo
+        if d == 0
+            return (0.0, 0.0, l)
+        let s = d / (1 - abs(2 * l - 1))
+        let h = if hi == r then (g - b) / d % 6 else if hi == g then (b - r) / d + 2 else (r - g) / d + 4
+        return (h * 60, s, l)
+    func lighter(amount: float = 0.1) -> Color
+        let (h, s, l) = me.hsl()
+        return hsl(h, s, min(l + amount, 1.0))
+    func darker(amount: float = 0.1) -> Color
+        let (h, s, l) = me.hsl()
+        return hsl(h, s, max(l - amount, 0.0))
+    ## Between two colors; 0.5 is the middle.
+    func mix(other: Color, part: float = 0.5) -> Color = Color(round(my.red + (other.red - my.red) * part), round(my.green + (other.green - my.green) * part), round(my.blue + (other.blue - my.blue) * part))
+    ## The color on the other side of the color wheel.
+    func opposite() -> Color
+        let (h, s, l) = me.hsl()
+        return hsl((h + 180) % 360, s, l)
+    func brightness() -> float = (my.red * 299 + my.green * 587 + my.blue * 114) / 255000
+    ## Black or white, whichever is easier to read on this color.
+    func text_color() -> Color = if me.brightness() > 0.55 then Color(0, 0, 0) else Color(255, 255, 255)
+let _names = {"black": 0x000000, "white": 0xffffff, "red": 0xe53935, "green": 0x43a047, "blue": 0x1e88e5, "yellow": 0xfdd835, "orange": 0xfb8c00, "purple": 0x8e24aa, "pink": 0xec407a, "gray": 0x808080, "brown": 0x795548, "cyan": 0x00bcd4, "navy": 0x1a237e, "gold": 0xffc107, "silver": 0xc0c0c0, "teal": 0x009688}
+## Reads "#5b4bdb", "#fff" or a name such as "orange".
+func parse(source: text) -> Color
+    let t = source.trim().lower()
+    if t in _names
+        return from_number(_names[t])
+    var h = t.replace("#", "")
+    if h.length() == 3
+        h = h.chars().map(c -> c + c).join("")
+    if h.length() != 6
+        fail error("'{source}' is not a color", kind: "value")
+    let v = h.chars().map(c -> "0123456789abcdef".index_of(c))
+    if v.any(x -> x < 0)
+        fail error("'{source}' is not a color", kind: "value")
+    return Color(v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5])
+func from_number(n: int) -> Color = Color(n >> 16 & 255, n >> 8 & 255, n & 255)
+func rgb(red: int, green: int, blue: int) -> Color = Color(clamp(red, 0, 255), clamp(green, 0, 255), clamp(blue, 0, 255))
+func hsl(hue: float, saturation: float, lightness: float) -> Color
+    let c = (1 - abs(2 * lightness - 1)) * saturation
+    let h = hue % 360 / 60
+    let x = c * (1 - abs(h % 2 - 1))
+    let m = lightness - c / 2
+    let (r, g, b) = if h < 1 then (c, x, 0.0) else if h < 2 then (x, c, 0.0) else if h < 3 then (0.0, c, x) else if h < 4 then (0.0, x, c) else if h < 5 then (x, 0.0, c) else (c, 0.0, x)
+    return rgb(round((r + m) * 255), round((g + m) * 255), round((b + m) * 255))
+## n different colors that fit together.
+func palette(n: int, saturation: float = 0.65, lightness: float = 0.55) -> [Color] = [hsl(360 * i / n, saturation, lightness) for i in 0..<n]

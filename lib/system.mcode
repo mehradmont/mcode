@@ -1,0 +1,40 @@
+## The computer: environment, memory, folders, opening things
+
+extern func _env(k: text) -> text? = "sys_env"
+extern func _set_env(k: text, v: text) = "sys_set_env"
+extern func _info(w: int) -> text = "sys_info"
+extern func _number(w: int) -> int = "sys_number"
+extern func _folder(w: int) -> text = "sys_folder"
+
+## What was written after the name of the program when it was started.
+extern func args() -> [text] = "mc_args"
+## "windows" or "linux".
+func name() -> text = _info(0)
+func is_windows() -> bool = _info(0) == "windows"
+func version() -> text = _info(3)
+func computer_name() -> text = _info(1)
+func user_name() -> text = _info(2)
+## The number of processor cores.
+func processors() -> int = _number(0)
+## The memory of the computer, in bytes.
+func total_memory() -> int = _number(1)
+func free_memory() -> int = _number(2)
+## The memory this program uses, in bytes.
+func used_memory() -> int = _number(4)
+func process_id() -> int = _number(3)
+
+## An environment variable, or none.
+func env(name: text) -> text? = _env(name)
+func set_env(name: text, value: text) = _set_env(name, value)
+## The folder the program works in.
+extern func current_folder() -> text = "sys_cwd"
+extern func change_folder(folder: text) = "sys_chdir"
+## The path of the running program.
+func program_path() -> text = _folder(6)
+## Opens a file or web address with its usual program.
+extern func open(what: text) -> bool = "sys_open"
+## Waits some seconds: sleep(0.5).
+extern func sleep(seconds: float) = "sys_sleep"
+extern func _exit(code: int) = "mc_exit"
+## Ends the program; other programs can read the code, 0 means that all went well.
+func exit(code: int = 0) = _exit(code)

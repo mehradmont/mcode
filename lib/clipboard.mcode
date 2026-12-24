@@ -1,0 +1,8 @@
+## Copy and paste text
+
+extern func _get() -> text? = "sys_clip_get"
+extern func _set(t: text) -> bool = "sys_clip_set"
+## The text in the clipboard, or none.
+func get() -> text? = _get()
+## Copies a text.
+func set(value) -> bool = _set(text(value))

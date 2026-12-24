@@ -1,0 +1,150 @@
+## Command line programs: options, flags and automatic help
+
+type _Option
+    name: text
+    help: text
+    default: text?
+    is_flag: bool
+    short: text
+type App
+    name: text
+    about = ""
+    _options: [_Option] = []
+    _arguments: [_Option] = []
+    _commands: [App] = []
+    _run: func(Options)? = none
+    ## A named value: --name Ali or --name=Ali
+    func option(name: text, help: text = "", default: text? = none, short: text = "") -> App
+        my._options.add(_Option(name, help, default, false, short))
+        return me
+    ## A switch that is on or off: --loud
+    func flag(name: text, help: text = "", short: text = "") -> App
+        my._options.add(_Option(name, help, "", true, short))
+        return me
+    ## A value without a name, in order.
+    func argument(name: text, help: text = "", default: text? = none) -> App
+        my._arguments.add(_Option(name, help, default, false, ""))
+        return me
+    ## A command with its own options, such as "git push". Returns it.
+    func command(name: text, about: text = "") -> App
+        let c = App(name, about)
+        my._commands.add(c)
+        return c
+    ## What a command does.
+    func action(work: func(Options)) -> App
+        my._run = work
+        return me
+    func help() -> text
+        var out = if my.about.is_empty() then "" else my.about + "\n\n"
+        out += "Usage: {my.name}"
+        if not my._commands.is_empty()
+            out += " <command>"
+        for a in my._arguments
+            out += if a.default == none then " <{a.name}>" else " [{a.name}]"
+        out += " [options]\n"
+        func part(title: text, rows: [(text, text)])
+            if not rows.is_empty()
+                let w = rows.map(r -> r.0.length()).max() or 0
+                out += "\n{title}:\n"
+                for r in rows
+                    out += "  {r.0.pad_right(w)}  {r.1}".trim_end() + "\n"
+        part("Commands", my._commands.map(c -> (c.name, c.about)))
+        part("Arguments", my._arguments.map(a -> (a.name, a.help)))
+        let os = my._options.map(o -> ((if o.short.is_empty() then "    " else "-{o.short}, ") + "--{o.name}" + (if o.is_flag then "" else " <value>"), o.help + (if o.is_flag or (o.default or "") == "" then "" else " (normally {o.default})")))
+        part("Options", os + [("    --help", "show this help")])
+        return out
+    ## Reads the arguments. Wrong input prints a message and ends the program.
+    func parse(arguments: [text] = args()) -> Options
+        try
+            return me.read(arguments)
+        catch e
+            if e.kind == "help"
+                say e.message
+                exit(0)
+            say "error: {e.message}"
+            say "use --help to see how it works"
+            exit(2)
+        return Options()
+    ## Reads the arguments and runs the chosen command.
+    func run(arguments: [text] = args())
+        let o = me.parse(arguments)
+        for c in my._commands
+            if c.name == o.command
+                let f = c._run
+                if f != none
+                    f(o)
+                return
+        let f = my._run
+        if f != none
+            f(o)
+        else
+            say me.help()
+    ## Like 'parse', but fails with an error instead of ending the program.
+    func read(arguments: [text]) -> Options
+        let o = Options()
+        if not my._commands.is_empty() and not arguments.is_empty() and not arguments[0].starts_with("-")
+            for c in my._commands
+                if c.name == arguments[0]
+                    let r = App("{my.name} {c.name}", c.about, my._options + c._options, c._arguments).read(arguments.drop(1))
+                    r.command = c.name
+                    return r
+            fail error("there is no command '{arguments[0]}'", kind: "cli")
+        var i = 0
+        let rest: [text] = []
+        while i < arguments.length()
+            let a = arguments[i]
+            if a == "--"
+                rest.add_all(arguments.drop(i + 1))
+                break
+            if a == "--help" or a == "-h" and not my._options.any(x -> x.short == "h")
+                fail error(me.help(), kind: "help")
+            if a.starts_with("-") and a.length() > 1 and not a.is_number()
+                let n = if a.starts_with("--") then a.drop(2).before("=") else a.drop(1)
+                let op = my._options.find_where(x -> if a.starts_with("--") then x.name == n else x.short == n)
+                if op == none
+                    fail error("unknown option '{a}'", kind: "cli")
+                if op.is_flag
+                    o._values[op.name] = "yes"
+                else if "=" in a
+                    o._values[op.name] = a.after("=")
+                else
+                    i += 1
+                    if i >= arguments.length()
+                        fail error("the option --{op.name} needs a value", kind: "cli")
+                    o._values[op.name] = arguments[i]
+            else
+                rest.add(a)
+            i += 1
+        for j, a in my._arguments
+            if j < rest.length()
+                o._values[a.name] = rest[j]
+        o.rest = rest.drop(my._arguments.length())
+        for x in my._options + my._arguments
+            if x.name not in o._values
+                let d = x.default
+                if d == none
+                    fail error("'{x.name}' is missing", kind: "cli")
+                o._values[x.name] = d
+        return o
+
+type Options
+    command = ""
+    ## Arguments beyond the named ones.
+    rest: [text] = []
+    _values: {text: text} = {}
+    func get(name: text) -> text = my._values.get(name) or ""
+    func int(name: text) -> int
+        let v = me.get(name).to_int()
+        if v == none
+            fail error("'{name}' must be a whole number", kind: "cli")
+        return v
+    func float(name: text) -> float
+        let v = me.get(name).to_float()
+        if v == none
+            fail error("'{name}' must be a number", kind: "cli")
+        return v
+    ## Was a flag given?
+    func has(name: text) -> bool = me.get(name) != ""
+
+## Describes a command line program.
+func app(name: text, about: text = "") -> App = App(name, about)

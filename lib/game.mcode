@@ -1,0 +1,163 @@
+## 2D games: a window, a picture that is drawn 60 times a second, keys and mouse
+use image
+use system
+use time
+
+extern func _handler(f: func(int, int, int, int, text)) = "ui_handler"
+extern func _window(id: int, title: text, w: int, h: int, fixed: bool, shown: bool) -> ptr = "ui_window"
+extern func _show(w: ptr, on: bool) = "ui_show"
+extern func _control(win: ptr, id: int, kind: int, t: text, rtl: bool) -> ptr = "ui_control"
+extern func _place(h: ptr, x: float, y: float, w: float, g: float) = "ui_place"
+extern func _picture(h: ptr, p: bytes, w: int, g: int) = "ui_picture"
+extern func _redraw(h: ptr) = "ui_redraw"
+extern func _step() -> bool = "ui_step"
+extern func _focus(h: ptr) = "ui_focus"
+extern func _fullscreen(w: ptr, on: bool) = "ui_fullscreen"
+extern func _fine_timer() = "sys_fine_timer"
+extern func _set_title(h: ptr, t: text) = "ui_set_title"
+
+let _held: {text} = {}
+let _new: {text} = {}
+var _x = 0.0
+var _y = 0.0
+var _wheel = 0
+var _running = false
+var _full = false
+var _win: ptr? = none
+var _canvas: ptr? = none
+var _count = 0
+
+## Is a key held down? Names: "left", "right", "up", "down", "space", "enter", "a" ...
+func key(name: text) -> bool = name in _held
+## Was a key pressed since the last picture?
+func pressed(name: text) -> bool = name in _new
+## The mouse position in the picture.
+func mouse_x() -> float = _x
+func mouse_y() -> float = _y
+## Is a mouse button held down? "left", "right" or "middle"
+func mouse(button: text = "left") -> bool = "mouse " + button in _held
+## Was a mouse button pressed since the last picture?
+func clicked(button: text = "left") -> bool = "mouse " + button in _new
+## How far the mouse wheel was turned since the last picture.
+func wheel() -> int = _wheel
+## How many pictures were drawn so far.
+func frames() -> int = _count
+## Ends the game after this picture.
+func quit()
+    _running = false
+func full_screen(on: bool = true)
+    _full = on
+    if _win != none
+        _fullscreen(_win!, on)
+func set_title(title: text)
+    if _win != none
+        _set_title(_win!, title)
+
+func _event(id: int, event: int, a: int, b: int, t: text)
+    match event
+        3
+            _running = false
+        4
+            if _canvas != none
+                _place(_canvas!, 0, 0, a, b)
+        7
+            if a == 1
+                if b == 1
+                    _new.add(t)
+                    if t == "f11"
+                        full_screen(not _full)
+                _held.add(t)
+            else
+                _held.remove(t)
+        8, 9, 10
+            _x = float(a)
+            _y = float(b)
+            if event == 9
+                _held.add("mouse " + t)
+                _new.add("mouse " + t)
+            if event == 10
+                _held.remove("mouse " + t)
+        13
+            _wheel += a
+        else -> none
+
+## Opens a window and calls 'frame' about 60 times a second with the picture and the
+## seconds since the last one:  game.run("Ball", 640, 480) do p, dt
+func run(title: text, width: int, height: int, frame: func(image.Image, float), speed: int = 60)
+    let p = image.new(width, height, "black")
+    # tests run a fixed number of pictures without a window
+    let limit = (system.env("MCODE_GAME_FRAMES") or "").to_int()
+    let headless = limit != none and system.env("MCODE_GAME_WINDOW") == none
+    _running = true
+    if not headless
+        _handler(_event)
+        _fine_timer()
+        let w = _window(1, title, width, height, false, false)
+        let c = _control(w, 2, 10, "", false)
+        _win = w
+        _canvas = c
+        _picture(c, p.pixels, width, height)
+        _place(c, 0, 0, width, height)
+        _show(w, true)
+        _focus(c)
+    var last = time.clock()
+    var next = last
+    while _running
+        if not headless and not _step()
+            break
+        let now = time.clock()
+        frame(p, if headless then 1.0 / speed else min(now - last, 0.1))
+        last = now
+        _count += 1
+        _new.clear()
+        _wheel = 0
+        if not headless
+            _redraw(_canvas!)
+        if limit != none and _count >= limit
+            let shot = system.env("MCODE_GAME_SHOT")
+            if shot != none
+                p.save(shot)
+            break
+        if not headless
+            next += 1.0 / speed
+            let left = next - time.clock()
+            if left > 0
+                time.sleep(left)
+            else if left < -0.25
+                next = time.clock()
+
+## A picture or colored box that moves.
+type Sprite
+    x: float
+    y: float
+    width: float
+    height: float
+    color = "white"
+    picture: image.Image? = none
+    ## Speed in pixels per second.
+    speed_x = 0.0
+    speed_y = 0.0
+    angle = 0.0
+    alive = true
+    ## Moves by its speed.
+    func move(dt: float)
+        my.x += my.speed_x * dt
+        my.y += my.speed_y * dt
+    func draw(p: image.Image)
+        let i = my.picture
+        if i != none
+            p.draw(i, my.x, my.y, my.width, my.height, my.angle)
+        else
+            p.rect(my.x, my.y, my.width, my.height, my.color)
+    func touches(o: Sprite) -> bool = my.x < o.x + o.width and o.x < my.x + my.width and my.y < o.y + o.height and o.y < my.y + my.height
+    func contains(x: float, y: float) -> bool = x >= my.x and y >= my.y and x < my.x + my.width and y < my.y + my.height
+    ## Stays inside an area; tells whether it hit the edge.
+    func keep_inside(width: float, height: float) -> bool
+        let a = clamp(my.x, 0.0, width - my.width)
+        let b = clamp(my.y, 0.0, height - my.height)
+        let hit = a != my.x or b != my.y
+        my.x = a
+        my.y = b
+        return hit
+func box(x: float, y: float, width: float, height: float, color: text = "white") -> Sprite = Sprite(x, y, width, height, color)
+func sprite(picture: image.Image, x: float, y: float) -> Sprite = Sprite(x, y, float(picture.width), float(picture.height), "white", picture)

@@ -1,0 +1,110 @@
+## Matrices: multiply, solve equations, invert
+
+type Matrix
+    rows: int
+    columns: int
+    data: [float]
+    func at(row: int, column: int) -> float = my.data[row * my.columns + column]
+    func set(row: int, column: int, value: float)
+        my.data[row * my.columns + column] = value
+    func row(i: int) -> [float] = my.data.slice(i * my.columns, (i + 1) * my.columns)
+    func column(i: int) -> [float] = [my.data[r * my.columns + i] for r in 0..<my.rows]
+    func to_rows() -> [[float]] = [me.row(i) for i in 0..<my.rows]
+    func map(f: (float) -> float) -> Matrix = Matrix(my.rows, my.columns, my.data.map(f))
+    func _same(o: Matrix)
+        if o.rows != my.rows or o.columns != my.columns
+            fail error("the matrices have different sizes", kind: "matrix")
+    func plus(o: Matrix) -> Matrix
+        me._same(o)
+        return Matrix(my.rows, my.columns, [x + o.data[i] for i, x in my.data])
+    func minus(o: Matrix) -> Matrix
+        me._same(o)
+        return Matrix(my.rows, my.columns, [x - o.data[i] for i, x in my.data])
+    func scale(k: float) -> Matrix = me.map(x -> x * k)
+    ## The matrix product: a * b
+    func times(o: Matrix) -> Matrix
+        if my.columns != o.rows
+            fail error("cannot multiply {my.rows}x{my.columns} by {o.rows}x{o.columns}", kind: "matrix")
+        let r = zeros(my.rows, o.columns)
+        let a = my.data
+        let b = o.data
+        let c = r.data
+        for i in 0..<my.rows
+            for k in 0..<my.columns
+                let v = a[i * my.columns + k]
+                if v != 0
+                    let bi = k * o.columns
+                    let ci = i * o.columns
+                    for j in 0..<o.columns
+                        c[ci + j] += v * b[bi + j]
+        return r
+    ## Rows and columns swapped.
+    func transpose() -> Matrix
+        let r = zeros(my.columns, my.rows)
+        for i in 0..<my.rows
+            for j in 0..<my.columns
+                r.data[j * my.rows + i] = my.data[i * my.columns + j]
+        return r
+    func determinant() -> float
+        if my.rows != my.columns
+            fail error("only square matrices have a determinant", kind: "matrix")
+        let a = me.to_rows()
+        var d = 1.0
+        for c in 0..<my.rows
+            let p = _pivot(a, c)
+            if abs(a[p][c]) < 1e-12
+                return 0.0
+            if p != c
+                a.swap(p, c)
+                d = -d
+            d *= a[c][c]
+            for r in c + 1..<my.rows
+                let f = a[r][c] / a[c][c]
+                for j in c..<my.rows
+                    a[r][j] -= f * a[c][j]
+        return d
+    ## Solves me * x = b.
+    func solve(b: Matrix) -> Matrix
+        if my.rows != my.columns or b.rows != my.rows
+            fail error("solve needs a square matrix and a right side of the same height", kind: "matrix")
+        let n = my.rows
+        let a = [me.row(i) + b.row(i) for i in 0..<n]
+        for c in 0..<n
+            let p = _pivot(a, c)
+            if abs(a[p][c]) < 1e-12
+                fail error("these equations have no single solution", kind: "matrix")
+            a.swap(p, c)
+            let k = a[c][c]
+            for j in 0..<a[c].length()
+                a[c][j] = a[c][j] / k
+            for r in 0..<n
+                if r != c and a[r][c] != 0
+                    let f = a[r][c]
+                    for j in c..<a[r].length()
+                        a[r][j] -= f * a[c][j]
+        return of([a[i].drop(n) for i in 0..<n])
+    func inverse() -> Matrix = me.solve(identity(my.rows))
+    func to_text() -> text = me.to_rows().map(r -> r.map(x -> "{x:.4}".pad_left(10)).join(" ")).join("\n")
+func _pivot(a: [[float]], c: int) -> int
+    var p = c
+    for r in c + 1..<a.length()
+        if abs(a[r][c]) > abs(a[p][c])
+            p = r
+    return p
+## Creates a matrix from rows: matrix.of([[1, 2], [3, 4]])
+func of(rows: [[float]]) -> Matrix
+    let n = if rows.is_empty() then 0 else rows[0].length()
+    let d: [float] = []
+    for r in rows
+        if r.length() != n
+            fail error("all rows need the same length", kind: "matrix")
+        d.add_all(r)
+    return Matrix(rows.length(), n, d)
+func zeros(rows: int, columns: int) -> Matrix = Matrix(rows, columns, list_of(rows * columns, 0.0))
+func identity(n: int) -> Matrix
+    let m = zeros(n, n)
+    for i in 0..<n
+        m.set(i, i, 1.0)
+    return m
+func column(values: [float]) -> Matrix = Matrix(values.length(), 1, values.copy())
+func dot(a: [float], b: [float]) -> float = a.zip(b).map(p -> p.0 * p.1).sum()

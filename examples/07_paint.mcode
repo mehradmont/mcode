@@ -1,0 +1,36 @@
+# Paint with the mouse; save the picture as PNG
+use gui
+use image
+
+let w = gui.window("Paint", 760, 560)
+let bar = w.row()
+let canvas = w.canvas(720, 440)
+let picture = canvas.picture()
+var color = "#5b4bdb"
+var painting = false
+var last = (0.0, 0.0)
+
+for c in ["#5b4bdb", "#17a398", "#ef6c57", "#ffb703", "#222222", "#ffffff"]
+    bar.canvas(28, 28).draw(image.new(28, 28, c)).on_click(() -> color = c)
+bar.label("Size")
+let size = bar.slider(0.2).width(120)
+bar.space()
+bar.button("Clear") do
+    picture.clear("white")
+    canvas.refresh()
+bar.button("Save") do
+    let file = gui.save_file("Save the picture", "PNG|*.png", "picture.png")
+    if file != none
+        picture.save(file)
+
+canvas.on_mouse() do what, x, y
+    if what == "down"
+        painting = true
+        last = (x, y)
+    if painting
+        picture.line(last.0, last.1, x, y, color, thickness: 2 + size.value() * 40)
+        last = (x, y)
+        canvas.refresh()
+    if what == "up"
+        painting = false
+w.run()

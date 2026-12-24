@@ -1,0 +1,75 @@
+# A calculator with a real Windows window
+use gui
+
+let w = gui.window("Calculator", 300, 400, fixed: true)
+let screen = w.input("").font(24)
+screen.height(44)
+var fresh = false
+
+# reads numbers and + - * / with the usual order
+type Reader
+    source: text
+    at = 0
+    func peek() -> text = if my.at < my.source.length() then my.source[my.at] else ""
+    func next() -> text
+        my.at += 1
+        return my.source[my.at - 1]
+    func sum() -> float
+        var r = me.product()
+        while me.peek() in ["+", "-"]
+            r = if me.next() == "+" then r + me.product() else r - me.product()
+        return r
+    func product() -> float
+        var r = me.value()
+        while me.peek() in ["*", "/"]
+            r = if me.next() == "*" then r * me.value() else r / me.value()
+        return r
+    func value() -> float
+        if me.peek() == "-"
+            me.next()
+            return -me.value()
+        if me.peek() == "("
+            me.next()
+            let r = me.sum()
+            me.next()
+            return r
+        var t = ""
+        while me.peek() != "" and me.peek() in "0123456789."
+            t += me.next()
+        return float(t)
+
+func calculate(source: text) -> text
+    let r = Reader(source.replace(" ", ""))
+    let v = r.sum()
+    if r.at < r.source.length()
+        fail error("did not understand '{r.peek()}'")
+    return if v == round(v) and abs(v) < 1e15 then "{round(v)}" else "{v}"
+
+func show_result()
+    try
+        screen.set_text(calculate(screen.text()))
+    catch
+        screen.set_text("error")
+    fresh = true
+
+func press(key: text)
+    if key == "="
+        show_result()
+    else if key == "C"
+        screen.set_text("")
+    else
+        if fresh and key[0].is_digit() or screen.text() == "error"
+            screen.set_text("")
+        fresh = false
+        screen.set_text(screen.text() + key)
+
+for line in ["7 8 9 /", "4 5 6 *", "1 2 3 -", "0 . = +", "( ) C"]
+    let row = w.row().gap(6)
+    for key in line.words()
+        row.button(key, () -> press(key)).font(18).grow().height(48)
+screen.on_enter(show_result)
+
+test "calculate"
+    assert calculate("1+2*3") == "7" and calculate("(1+2)*3") == "9" and calculate("-4/8") == "-0.5"
+
+w.run()

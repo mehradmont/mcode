@@ -1,0 +1,25 @@
+## Invented data for tests: names, addresses, dates and texts
+use random
+use time
+
+let _first = ["Emma", "Liam", "Olivia", "Noah", "Mia", "Lucas", "Sofia", "Leo", "Nora", "Adam", "Hana", "Omar", "Elif", "Ivan", "Yuki", "Sara", "David", "Lina", "Max", "Zoe"]
+let _last = ["Smith", "Garcia", "Kim", "Novak", "Rossi", "Silva", "Meyer", "Haddad", "Sato", "Jensen", "Khan", "Dubois", "Popov", "Brown", "Costa", "Larsen"]
+let _fa_first = ["علی", "سارا", "رضا", "مریم", "امیر", "زهرا", "حسین", "نگار", "آرش", "لیلا", "سینا", "نازنین", "پویا", "شیرین", "کیان", "مهسا"]
+let _fa_last = ["احمدی", "محمدی", "کریمی", "رضایی", "موسوی", "حسینی", "جعفری", "صادقی", "نوری", "کاظمی", "رستمی", "شریفی"]
+let _cities = ["London", "Tehran", "Tokyo", "Paris", "Berlin", "Toronto", "Istanbul", "Madrid", "Oslo", "Cairo", "Seoul", "Lima"]
+let _streets = ["Oak Street", "Park Avenue", "Hill Road", "Lake Lane", "Station Road", "Garden Street", "Mill Way"]
+let _words = "time water light people music paper river small bright open travel garden story window simple future silver morning travel idea quiet strong blue market letter dream road summer coffee friend".split(" ")
+func first_name() -> text = random.pick(_first)
+func name() -> text = "{random.pick(_first)} {random.pick(_last)}"
+func persian_name() -> text = "{random.pick(_fa_first)} {random.pick(_fa_last)}"
+func email() -> text = "{random.pick(_first)}.{random.pick(_last)}{random.int(1, 99)}@example.com".lower()
+func phone() -> text = "+1 555 01{random.int(0, 99):02} {random.int(1000, 9999)}"
+func city() -> text = random.pick(_cities)
+func address() -> text = "{random.int(1, 250)} {random.pick(_streets)}, {city()}"
+func company() -> text = "{random.pick(_last)} {random.pick(["Ltd", "Group", "Labs", "& Co", "Systems"])}"
+func word() -> text = random.pick(_words)
+func sentence(words: int = 8) -> text = [word() for _ in 0..<words].join(" ").capitalize() + "."
+func paragraph(sentences: int = 4) -> text = [sentence(random.int(5, 11)) for _ in 0..<sentences].join(" ")
+## A date in the last years.
+func date(years: int = 5) -> time.DateTime = time.now().add(days: -random.int(0, years * 365)).start_of_day()
+func price(low: float = 1.0, high: float = 100.0) -> float = round_to(random.float(low, high), 2)

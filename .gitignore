@@ -1,0 +1,9 @@
+/dist/
+*.o
+*.exe
+*.key
+*.db
+*.db-shm
+*.db-wal
+/installer/version.rc
+/mcode

@@ -1,0 +1,40 @@
+## Makes data smaller: gzip and zlib
+
+extern func _pack(b: bytes, level: int) -> bytes = "zl_compress"
+extern func _expand(b: bytes, raw: bool) -> bytes = "zl_expand"
+extern func _crc(b: bytes) -> int = "ck_crc32"
+
+func zlib(data: bytes, level: int = 8) -> bytes = _pack(data, level)
+func unzlib(data: bytes) -> bytes = _expand(data, false)
+## Raw deflate data without a frame.
+func deflate(data: bytes, level: int = 8) -> bytes
+    let z = _pack(data, level)
+    return z.slice(2, z.length() - 4)
+func inflate(data: bytes) -> bytes = _expand(data, true)
+func _number(n: int) -> bytes = bytes([n & 255, n >> 8 & 255, n >> 16 & 255, n >> 24 & 255])
+## Packs like the program gzip (.gz files).
+func gzip(data: bytes) -> bytes
+    let out = bytes([31, 139, 8, 0, 0, 0, 0, 0, 0, 255])
+    out.extend_with(deflate(data))
+    out.extend_with(_number(_crc(data)))
+    out.extend_with(_number(data.length()))
+    return out
+func gunzip(data: bytes) -> bytes
+    if data.length() < 18 or data[0] != 31 or data[1] != 139
+        fail error("this is not gzip data", kind: "compress")
+    let flags = data[3]
+    var at = 10
+    if flags & 4 != 0
+        at += 2 + data[at] + data[at + 1] * 256
+    for bit in [8, 16]
+        if flags & bit != 0
+            while data[at] != 0
+                at += 1
+            at += 1
+    if flags & 2 != 0
+        at += 2
+    let out = _expand(data.slice(at, data.length() - 8), true)
+    let n = data.length()
+    if _crc(out) != data[n - 8] + (data[n - 7] << 8) + (data[n - 6] << 16) + (data[n - 5] << 24)
+        fail error("the compressed data is damaged", kind: "compress")
+    return out

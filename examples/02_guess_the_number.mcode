@@ -1,0 +1,20 @@
+# The computer thinks of a number, you guess it.
+use random
+
+let secret = random.int(1, 100)
+var tries = 0
+say "I am thinking of a number from 1 to 100."
+
+while true
+    let guess = ask("Your guess: ").to_int()
+    if guess == none
+        say "Please type a number."
+        continue
+    tries += 1
+    if guess < secret
+        say "Too small!"
+    else if guess > secret
+        say "Too big!"
+    else
+        say "Correct! You needed {tries} tries."
+        break

@@ -1,0 +1,143 @@
+# console, cli, log, config, markdown, template, cache, schedule, events, validate
+use console
+use cli
+use log
+use config
+use markdown
+use template
+use cache
+use schedule
+use events
+use validate
+use files
+use path
+use time
+
+test "console"
+    assert console.table_text([["a", "سلام"], ["xyz", "1"]]) == "┌─────┬──────┐\n│ a   │ سلام │\n├─────┼──────┤\n│ xyz │ 1    │\n└─────┴──────┘"
+    assert console.visible_length("\e[31mab\e[0m") == 2 and console.visible_length("你") == 2
+    assert console.width() > 0
+
+test "cli"
+    let a = cli.app("tool", "Does things").option("name", "a name", default: "x", short: "n").flag("loud", "shout").argument("file", "input").argument("more", "", default: "-")
+    let o = a.read(["in.txt", "--name=Ali", "--loud"])
+    assert o.get("file") == "in.txt" and o.get("name") == "Ali" and o.has("loud") and o.get("more") == "-"
+    assert a.read(["-n", "Z", "f", "g", "h"]).rest == ["h"] and not a.read(["f"]).has("loud")
+    var why = ""
+    try
+        a.read(["--zzz"])
+    catch e
+        why = e.message
+    assert why == "unknown option '--zzz'"
+    assert "Usage: tool <file> [more] [options]" in a.help() and "-n, --name <value>  a name (normally x)" in a.help()
+    var ran = ""
+    let b = cli.app("git")
+    b.command("push", "send").argument("where").option("count", default: "1").action(o -> ran = "push {o.get("where")} {o.int("count")}")
+    b.run(["push", "home", "--count", "3"])
+    assert ran == "push home 3"
+
+test "log"
+    let f = path.join(files.temp(), "mcode-log.txt")
+    files.write(f, "")
+    log.to_file(f, screen: false)
+    log.debug("hidden")
+    log.info("shown {1 + 1}")
+    log.error("bad")
+    let l = files.read_lines(f)
+    assert l.length() == 2 and l[0].ends_with("INFO    shown 2") and "ERROR   bad" in l[1]
+    log.to_file("", screen: true)
+    files.delete(f)
+
+test "config"
+    let source = '''
+        title = "My app" # comment
+        port = 8080
+        ratio = 0.5
+        on = true
+        list = [1, 2,
+                3]
+        [server]
+        host = localhost
+        [server.tls]
+        file = 'c:\key.pem'
+        [[item]]
+        n = 1
+        [[item]]
+        n = 2
+        '''
+    let c = config.parse(source)
+    assert c["title"] == "My app" and c["port"] == 8080 and c["ratio"] == 0.5 and c["on"] == true and c["list"] == [1, 2, 3]
+    let s: any = c["server"]
+    assert s.host == "localhost" and s.tls.file == 'c:\key.pem' and c["item"][1].n == 2
+    let back = config.parse(config.write({"a": 1, "s": {"b": "x\"y\\z", "c": [true, 2.5]}}))
+    assert back["a"] == 1 and back["s"].b == "x\"y\\z" and back["s"].c == [true, 2.5]
+
+test "markdown"
+    let m = markdown.to_html("# Hi **you**\n\nText with `a<b` and [link](http://x.y?a=1&b=2).\nNext *line*\n\n- one\n- two\n  1. in\n\n> quote\n\n```js\nif (a < b) {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n")
+    assert "<h1>Hi <strong>you</strong></h1>" in m and "<code>a&lt;b</code>" in m and "<a href=\"http://x.y?a=1&amp;b=2\">link</a>" in m and "<em>line</em>" in m
+    assert "<ul>\n<li>one</li>\n<li>two\n<ol>\n<li>in</li>\n</ol>\n</li>\n</ul>" in m and "<blockquote>\n<p>quote</p>\n</blockquote>" in m
+    assert "<pre><code class=\"language-js\">if (a &lt; b) \{\}\n</code></pre>" in m and "<td>2</td>" in m and "<hr>" in m
+    assert markdown.to_html("<script>x</script> [a](javascript:alert(1))") == "<p>&lt;script&gt;x&lt;/script&gt; <a href=\"#\">a</a>)</p>\n"
+    assert markdown.to_html("2 * 3 * 4 snake_case_name") == "<p>2 * 3 * 4 snake_case_name</p>\n"
+
+test "template"
+    let t = '<h1>{{ title }}</h1>{% if items %}{% for x in items %}{{ number }}.{{ x.name }}{% if not last %}, {% end %}{% end %}{% else %}none{% end %}'
+    assert template.fill(t, {"title": "A&B", "items": [{"name": "x"}, {"name": "y"}]}) == "<h1>A&amp;B</h1>1.x, 2.y"
+    assert template.fill(t, {"title": "T", "items": []}) == "<h1>T</h1>none"
+    assert template.fill('{% for k, v in m %}{{k}}={{v}};{% end %}{{ raw h }}', {"m": {"a": 1, "b": 2}, "h": "<b>"}) == "a=1;b=2;<b>"
+    assert template.fill('{% if age >= 18 and name == "Ali" %}yes{% else %}no{% end %}', {"age": 20, "name": "Ali"}) == "yes"
+    var why = ""
+    try
+        template.fill('{% if x %}a', {"x": 1})
+    catch e
+        why = e.message
+    assert why == '{% end %} is missing for \'if\''
+
+test "cache, schedule, events"
+    let c = cache.new<int>(seconds: 0.05, limit: 2)
+    var made = 0
+    func make() -> int
+        made += 1
+        return 7
+    assert c.get_or_add("a", make) == 7 and c.get_or_add("a", make) == 7 and made == 1
+    c.set("b", 1)
+    c.set("c", 2)
+    assert c.get("a") == none and c.get("c") == 2
+    time.sleep(0.07)
+    assert c.get("c") == none
+    let s = schedule.new()
+    var n = 0
+    let j = s.every(0.01, () -> n += 1)
+    s.after(0.05, () -> j.stop())
+    s.run()
+    assert n >= 2
+    let d = time.date(2024, 5, 15, 9, 0)
+    assert schedule.next_time(d, "08:30") == time.date(2024, 5, 16, 8, 30).timestamp and schedule.next_time(d, "10:00", [1]) == time.date(2024, 5, 20, 10, 0).timestamp
+    let e = events.new<int>()
+    var sum = 0
+    let id = e.listen(x -> sum += x)
+    e.once(x -> sum += x * 100)
+    e.send(1)
+    e.send(2)
+    e.forget(id)
+    e.send(3)
+    assert sum == 103
+    let v = events.value("a")
+    var seen = ""
+    v.changed.listen(x -> seen += x)
+    v.set("b")
+    v.set("b")
+    assert seen == "b"
+    let h = events.hub()
+    h.on("x", x -> seen += text(x))
+    h.send("x", 5)
+    assert seen == "b5"
+
+test "validate"
+    assert validate.is_email("a.b+c@site.co.uk") and not validate.is_email("a@b") and not validate.is_email("a b@c.de")
+    assert validate.is_url("https://a.b/c?d") and not validate.is_url("ftp:/x") and validate.is_ip("192.168.1.1") and not validate.is_ip("256.1.1.1")
+    assert validate.is_card("4111 1111 1111 1111") and not validate.is_card("4111 1111 1111 1112")
+    assert validate.is_iran_national_id("0499370899") and not validate.is_iran_national_id("0499370898") and validate.is_iran_mobile("09123456789")
+    assert validate.is_iban("GB82 WEST 1234 5698 7654 32") and not validate.is_iban("GB82 WEST 1234 5698 7654 33")
+    let f = validate.form({"name": "", "mail": "x", "age": "17"}).required("name").email("mail").number("age", 18, 99)
+    assert not f.ok() and f.errors == {"name": "is required", "mail": "is not an e-mail address", "age": "must be between 18.0 and 99.0"}

@@ -1,0 +1,132 @@
+# stats, matrix, ml, table, chart, bigint, decimal, graph, geometry, units, fake, color
+use stats
+use matrix
+use ml
+use table
+use chart
+use bigint
+use decimal
+use graph
+use geometry
+use units
+use fake
+use color
+use random
+use validate
+
+func near(a: float, b: float) -> bool = abs(a - b) < 0.000001
+
+test "stats"
+    let xs = [2.0, 4, 4, 4, 5, 5, 7, 9]
+    assert stats.mean(xs) == 5 and stats.deviation(xs, whole: true) == 2 and stats.median(xs) == 4.5 and stats.mode(xs) == 4
+    assert near(stats.correlation([1, 2, 3], [2, 4, 6]), 1) and stats.quantile([1, 2, 3, 4], 0.25) == 1.75
+    let l = stats.line([1, 2, 3, 4], [3, 5, 7, 9])
+    assert near(l.slope, 2) and near(l.start, 1) and near(l.at(10), 21) and near(l.fit, 1)
+    assert stats.moving_average([1, 2, 3, 4], 2) == [1.0, 1.5, 2.5, 3.5] and near(stats.normal_chance(1.96), 0.9750021)
+    assert stats.histogram([1, 2, 2, 3], 2).map(p -> p.1) == [1, 3]
+
+test "matrix"
+    let a = matrix.of([[1, 2], [3, 4]])
+    let b = matrix.of([[5, 6], [7, 8]])
+    assert (a * b).to_rows() == [[19.0, 22.0], [43.0, 50.0]] and near(a.determinant(), -2) and a.transpose().row(0) == [1.0, 3.0]
+    let i = a * a.inverse()
+    assert near(i.at(0, 0), 1) and near(i.at(0, 1), 0) and near(i.at(1, 1), 1)
+    let s = matrix.of([[2, 1], [1, 3]]).solve(matrix.column([3, 5]))
+    assert near(s.at(0, 0), 0.8) and near(s.at(1, 0), 1.4)
+    assert (a + b).at(0, 0) == 6 and (b - a).at(1, 1) == 4
+
+test "machine learning"
+    random.seed(1)
+    let rows = [[float(x), float(x * x % 7)] for x in 1..20]
+    let m = ml.linear(rows, rows.map(r -> 3 * r[0] - 2 * r[1] + 5))
+    assert abs(m.weights[0] - 3) < 0.001 and abs(m.weights[1] + 2) < 0.001 and abs(m.start - 5) < 0.001
+    let pts: [[float]] = []
+    let names: [text] = []
+    for i in 0..59
+        let k = i % 3
+        pts.add([random.normal(k * 10, 1), random.normal(k * 5, 1)])
+        names.add(["a", "b", "c"][k])
+    assert ml.neighbours(pts, names).predict([10, 5]) == "b"
+    let c = ml.clusters(pts, 3)
+    assert c.groups.unique().length() == 3 and c.groups[0] == c.groups[3] and c.groups[0] != c.groups[1]
+    let t = ml.tree(pts, names)
+    assert ml.accuracy(names, pts.map(p -> t.predict(p))) == 1
+    let lg = ml.logistic([[0], [1], [2], [3], [4], [5]], [false, false, false, true, true, true])
+    assert lg.predict([5]) and not lg.predict([0])
+    let n = ml.network([2, 6, 1])
+    let ins: [[float]] = [[0, 0], [0, 1], [1, 0], [1, 1]]
+    let err = n.learn(ins, [[0], [1], [1], [0]], rounds: 3000)
+    assert err < 0.05 and round(n.predict([0, 1])[0]) == 1 and round(n.predict([1, 1])[0]) == 0
+
+test "table"
+    let t = table.parse_csv("name,city,age\nAli,Tehran,30\nSara,Paris,25\nReza,Tehran,40\nMia,,")
+    assert t.length() == 4 and t.numbers("age") == [30.0, 25.0, 40.0] and t.row(1)["name"] == "Sara"
+    assert t.filter(r -> r.city == "Tehran").texts("name") == ["Ali", "Reza"]
+    assert t.sort("age", down: true).texts("name") == ["Reza", "Ali", "Sara", "Mia"] or t.sort("age", down: true).texts("name")[0] == "Mia"
+    let g = t.group("city", {"age": "mean", "people": "count"})
+    assert g.columns == ["city", "age", "people"] and g.row(0)["age"] == 35 and g.row(0)["people"] == 2
+    let j = t.join(table.new(["city", "country"], [["Tehran", "Iran"], ["Paris", "France"]]), "city")
+    assert j.length() == 3 and j.row(0)["country"] == "Iran"
+    let w = t.with("next", r -> if r.age == none then 0 else r.age + 1)
+    assert w.column("next")[0] == 31 and w.select(["next"]).columns == ["next"] and "Ali" in t.to_text()
+    assert table.from_records([{"a": 1}, {"b": 2}]).columns == ["a", "b"]
+
+test "chart"
+    let c = chart.new("Sales <2024>", ["Jan", "Feb", "Mar"]).bars("A", [3, 5, -1]).line("B", [2, 4, 6])
+    let s = c.to_svg()
+    assert s.starts_with("<svg") and s.ends_with("</svg>") and s.count("<rect") == 6 and "Sales &lt;2024&gt;" in s and "<polyline" in s
+    assert chart.nice_step(100) == 20 and chart.nice_step(0.9) == 0.2 and chart.pie("P", ["a", "b"], [1, 3]).count("<path") == 2
+    assert chart.text_bars(["a", "bb"], [1, 2], 4) == "a  ██ 1\nbb ████ 2"
+    assert "<circle" in chart.new("x").points("p", [1, 2], [3, 4]).to_svg()
+
+test "bigint"
+    assert text(bigint.factorial(30)) == "265252859812191058636308480000000"
+    let a = bigint.parse("123456789012345678901234567890")
+    let b = bigint.parse("987654321098765432109876543210")
+    assert text(a * b) == "121932631137021795226185032733622923332237463801111263526900"
+    assert text(b - a) == "864197532086419753208641975320" and text(a - b) == "-864197532086419753208641975320" and text(a + b) == "1111111110111111111011111111100"
+    let (q, r) = (a * b + bigint.of(17)).divide(b)
+    assert q == a and r == bigint.of(17) and a < b and a != b
+    assert text(bigint.of(2).power(200)) == "1606938044258990275541962092341162602522202993782792835301376"
+    assert text(bigint.of(-7).div(bigint.of(2))) == "-4" and text(bigint.of(-7).mod(bigint.of(2))) == "1"
+    assert text(bigint.of(3).power_mod(bigint.of(200), bigint.of(13))) == "9" and bigint.of(48).gcd(bigint.of(36)).to_int() == 12
+    random.seed(9)
+    for i in 1..300
+        let x = bigint.parse(random.text(random.int(1, 60), "0123456789"))
+        let y = bigint.parse("1" + random.text(random.int(0, 40), "0009999999"))
+        let (d, m) = x.divide(y)
+        assert d * y + m == x and m < y and not m.is_negative()
+
+test "decimal"
+    assert decimal.of("0.1") + decimal.of("0.2") == decimal.of("0.3") and text(decimal.of("1.10") * decimal.of("3")) == "3.30"
+    assert text(decimal.of("10").divide(decimal.of("3"), 4)) == "3.3333" and text(decimal.of("2").divide(decimal.of("3"), 2)) == "0.67"
+    assert text(decimal.of("2.345").round(2)) == "2.35" and text(decimal.of("-2.345").round(2)) == "-2.35" and text(decimal.of("0.05").round(1)) == "0.1"
+    assert decimal.of("1234567.5").format() == "1,234,567.50" and text(decimal.total([decimal.of("1.1"), decimal.of(2)])) == "3.1"
+    assert decimal.of("-0.5").to_float() == -0.5 and decimal.of("1") < decimal.of("1.01")
+
+test "graph"
+    let g = graph.new()
+    g.connect("A", "B", 4).connect("A", "C", 1).connect("C", "B", 2).connect("B", "D", 5).connect("X", "Y")
+    let s = g.shortest("A", "D")
+    assert s != none and s!.0 == ["A", "C", "B", "D"] and s!.1 == 8 and g.shortest("A", "X") == none
+    assert g.groups().length() == 2 and g.skeleton().length() == 4 and g.reachable("X") == ["X", "Y"]
+    let d = graph.new(both_ways: false)
+    d.connect("shirt", "tie").connect("tie", "jacket").connect("trousers", "jacket")
+    let o = d.order()
+    assert o.index_of("shirt") < o.index_of("tie") and o[-1] == "jacket"
+
+test "geometry, units, color, fake"
+    let v = geometry.Vector(3, 4)
+    assert v.length() == 5 and near((v + geometry.Vector(1, 0)).x, 4) and near(geometry.Vector(1, 0).rotate(90).y, 1)
+    let r = geometry.Rect(0, 0, 10, 10)
+    assert r.touches(geometry.Rect(9, 9, 5, 5)) and not r.touches(geometry.Rect(10, 0, 5, 5)) and r.overlap(geometry.Rect(5, 5, 10, 10))!.area() == 25
+    let p = geometry.Polygon([geometry.Vector(0, 0), geometry.Vector(4, 0), geometry.Vector(4, 3)])
+    assert p.area() == 6 and p.outline() == 12 and p.contains(geometry.Vector(3, 1)) and not p.contains(geometry.Vector(1, 2))
+    assert geometry.hull([geometry.Vector(0, 0), geometry.Vector(2, 0), geometry.Vector(1, 1), geometry.Vector(2, 2), geometry.Vector(0, 2)]).points.length() == 4
+    assert abs(geometry.earth_distance(35.6892, 51.389, 32.6539, 51.666) - 338) < 3
+    assert units.convert(1, "mile", "km") == 1.609344 and units.convert(100, "C", "F") == 212 and units.convert(1, "GB", "MB") == 1024
+    let c = color.parse("#5b4bdb")
+    assert c.hex() == "#5b4bdb" and color.parse("#fff").text_color().hex() == "#000000" and c.number() == 0x5b4bdb
+    let (h, s, l) = c.hsl()
+    assert color.hsl(h, s, l) == c and color.rgb(255, 0, 0).opposite().hex() == "#00ffff" and color.palette(5).unique().length() == 5
+    assert "@example.com" in fake.email() and fake.sentence(4).words().length() == 4 and validate.is_email(fake.email())

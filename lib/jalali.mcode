@@ -1,0 +1,116 @@
+## The Persian (Solar Hijri) calendar: تاریخ شمسی
+use time
+
+let month_names = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+let day_names = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
+let _breaks = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178]
+
+# leap = years since the last leap year (0 means leap), and the March day of Nowruz
+func _cal(jy: int) -> (int, int, int)
+    if jy < -61 or jy >= 3178
+        fail error("the Persian year {jy} is out of range", kind: "time")
+    let gy = jy + 621
+    var leap_j = -14
+    var jp = _breaks[0]
+    var jump = 0
+    for i in 1..<_breaks.length()
+        let jm = _breaks[i]
+        jump = jm - jp
+        if jy < jm
+            break
+        leap_j += jump // 33 * 8 + jump % 33 // 4
+        jp = jm
+    var n = jy - jp
+    leap_j += n // 33 * 8 + (n % 33 + 3) // 4
+    if jump % 33 == 4 and jump - n == 4
+        leap_j += 1
+    let leap_g = gy // 4 - (gy // 100 + 1) * 3 // 4 - 150
+    let march = 20 + leap_j - leap_g
+    if jump - n < 6
+        n = n - jump + (jump + 4) // 33 * 33
+    var leap = ((n + 1) % 33 - 1) % 4
+    if leap == -1
+        leap = 4
+    return (leap, gy, march)
+
+func is_leap(year: int) -> bool = _cal(year).0 == 0
+func days_in_month(year: int, month: int) -> int = if month <= 6 then 31 else if month <= 11 then 30 else if is_leap(year) then 30 else 29
+
+func _day_number(y: int, m: int, d: int) -> int
+    let (_, gy, march) = _cal(y)
+    return time.day_number(gy, 3, march) + (m - 1) * 31 - m // 7 * (m - 7) + d - 1
+
+## A date of the Persian calendar.
+type JalaliDate
+    year: int
+    month: int
+    day: int
+    hour = 0
+    minute = 0
+    second = 0
+    ## Saturday is 1, Friday is 7.
+    func weekday() -> int = (_day_number(my.year, my.month, my.day) + 5) % 7 + 1
+    func day_name() -> text = day_names[(_day_number(my.year, my.month, my.day) + 3) % 7]
+    func month_name() -> text = month_names[my.month - 1]
+    func is_leap_year() -> bool = is_leap(my.year)
+    ## The same moment in the common (Gregorian) calendar.
+    func to_datetime() -> time.DateTime
+        let n = _day_number(my.year, my.month, my.day)
+        let t = time.from_timestamp(n * 86400.0, 0)
+        return time.date(t.year, t.month, t.day, my.hour, my.minute, my.second)
+    func add_days(days: int) -> JalaliDate = from_datetime(me.to_datetime().add(days: days))
+    func add_months(months: int) -> JalaliDate
+        let n = my.year * 12 + my.month - 1 + months
+        let y = n // 12
+        let m = n % 12 + 1
+        return JalaliDate(y, m, min(my.day, days_in_month(y, m)), my.hour, my.minute, my.second)
+    func days_until(other: JalaliDate) -> int = _day_number(other.year, other.month, other.day) - _day_number(my.year, my.month, my.day)
+    ## Formats like the library 'time': "yyyy/MM/dd", "dddd d MMMM yyyy".
+    func format(pattern: text = "yyyy/MM/dd") -> text = time.format_fields(pattern, [my.year, my.month, my.day, my.hour, my.minute, my.second, 0, 0], me.month_name(), me.day_name())
+    ## The full date with Persian digits: "شنبه ۵ مهر ۱۴۰۳".
+    func persian() -> text = persian_digits(me.format("dddd d MMMM yyyy"))
+    func to_text() -> text = me.format()
+
+func now() -> JalaliDate = from_datetime(time.now())
+func today() -> JalaliDate
+    let t = time.now()
+    return from_datetime(t.start_of_day())
+## Creates a Persian date and checks it.
+func date(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> JalaliDate
+    if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month)
+        fail error("{year}/{month}/{day} is not a valid Persian date", kind: "time")
+    return JalaliDate(year, month, day, hour, minute, second)
+## Converts a common date to a Persian date.
+func from_datetime(t: time.DateTime) -> JalaliDate
+    let (y, m, d) = from_gregorian(t.year, t.month, t.day)
+    return JalaliDate(y, m, d, t.hour, t.minute, t.second)
+## Year, month and day in the Persian calendar for a common date.
+func from_gregorian(year: int, month: int, day: int) -> (int, int, int)
+    let n = time.day_number(year, month, day)
+    var jy = year - 621
+    let (leap, gy, march) = _cal(jy)
+    var k = n - time.day_number(gy, 3, march)
+    if k >= 0
+        if k <= 185
+            return (jy, 1 + k // 31, k % 31 + 1)
+        k -= 186
+    else
+        jy -= 1
+        k += 179
+        if leap == 1
+            k += 1
+    return (jy, 7 + k // 30, k % 30 + 1)
+## Year, month and day in the common calendar for a Persian date.
+func to_gregorian(year: int, month: int, day: int) -> (int, int, int)
+    let t = time.from_timestamp(_day_number(year, month, day) * 86400.0, 0)
+    return (t.year, t.month, t.day)
+## Reads "1403/05/12" (Persian digits work too).
+func parse(source: text) -> JalaliDate
+    let p = source.replace("-", "/").trim().split("/")
+    if p.length() != 3
+        fail error("'{source}' is not a date like 1403/05/12", kind: "time")
+    return date(int(p[0]), int(p[1]), int(p[2]))
+## Replaces 0-9 with ۰-۹.
+func persian_digits(source: text) -> text = [if c >= "0" and c <= "9" and c.byte_length() == 1 then "۰۱۲۳۴۵۶۷۸۹"[int(c)] else c for c in source].join("")
+## Replaces ۰-۹ with 0-9.
+func english_digits(source: text) -> text = [if c.is_digit() then text(int(c)) else c for c in source].join("")

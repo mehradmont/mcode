@@ -1,0 +1,101 @@
+## Direct network connections (TCP and UDP)
+
+extern func _connect(host: text, port: int, timeout: float) -> ptr = "net_connect"
+extern func _listen(host: text, port: int) -> ptr = "net_listen"
+extern func _accept(s: ptr) -> ptr = "net_accept"
+extern func _port(s: ptr) -> int = "net_port"
+extern func _peer(s: ptr) -> text = "net_peer"
+extern func _timeout(s: ptr, seconds: float) = "net_timeout"
+extern func _send(s: ptr, b: bytes) -> bool = "net_send"
+extern func _send_text(s: ptr, t: text) -> bool = "net_send_text"
+extern func _receive(s: ptr, max: int) -> bytes = "net_receive"
+extern func _close(s: ptr) = "net_close"
+extern func _udp(port: int) -> ptr = "net_udp"
+extern func _udp_send(s: ptr, host: text, port: int, b: bytes) = "net_udp_send"
+extern func _udp_receive(s: ptr) -> [any] = "net_udp_receive"
+
+type Connection
+    _s: ptr
+    _rest = bytes()
+    ## The address of the other side.
+    func address() -> text = _peer(my._s)
+    ## Sends text or bytes; false when the other side is gone.
+    func send(data) -> bool = _send(my._s, bytes(data))
+    func send_line(line: text) -> bool = _send_text(my._s, line + "\n")
+    ## Receives what has arrived (at most max bytes). Empty means the connection is closed.
+    func receive(max: int = 65536) -> bytes
+        if not my._rest.is_empty()
+            let r = my._rest.slice(0, min(max, my._rest.length()))
+            my._rest = my._rest.slice(r.length())
+            return r
+        return _receive(my._s, max)
+    ## Receives exactly n bytes, or none when the connection closes first.
+    func receive_exactly(n: int) -> bytes?
+        let out = bytes()
+        while out.length() < n
+            let b = me.receive(n - out.length())
+            if b.is_empty()
+                return none
+            out.extend_with(b)
+        return out
+    ## Receives one line without its end, or none when the connection is closed.
+    func receive_line() -> text?
+        let out = bytes()
+        while true
+            let b = me.receive()
+            if b.is_empty()
+                return if out.is_empty() then none else text(out)
+            var i = -1
+            for j, x in b
+                if x == 10
+                    i = j
+                    break
+            if i >= 0
+                out.extend_with(b.slice(0, i))
+                my._rest = b.slice(i + 1).plus(my._rest)
+                return text(out).trim_end()
+            out.extend_with(b)
+        return none
+    ## Everything until the connection closes.
+    func receive_all() -> bytes
+        let out = bytes()
+        while true
+            let b = me.receive()
+            if b.is_empty()
+                return out
+            out.extend_with(b)
+        return out
+    ## Puts bytes back, so that the next 'receive' returns them.
+    func put_back(data: bytes)
+        my._rest = data.plus(my._rest)
+    ## Gives up waiting after some seconds.
+    func timeout(seconds: float) = _timeout(my._s, seconds)
+    func close() = _close(my._s)
+
+type Server
+    _s: ptr
+    func port() -> int = _port(my._s)
+    ## Waits for the next connection.
+    func accept() -> Connection = Connection(_accept(my._s))
+    func close() = _close(my._s)
+
+## Connects to a server.
+func connect(host: text, port: int, timeout: float = 10.0) -> Connection = Connection(_connect(host, port, timeout))
+## Waits for connections on a port; 0 picks a free one.
+func listen(port: int, host: text = "0.0.0.0") -> Server = Server(_listen(host, port))
+
+type Message
+    data: bytes
+    host: text
+    port: int
+type Udp
+    _s: ptr
+    func port() -> int = _port(my._s)
+    func send(host: text, port: int, data) = _udp_send(my._s, host, port, bytes(data))
+    func receive() -> Message
+        let r = _udp_receive(my._s)
+        let b: bytes = r[0]
+        return Message(b, text(r[1]), int(r[2]))
+    func timeout(seconds: float) = _timeout(my._s, seconds)
+    func close() = _close(my._s)
+func udp(port: int = 0) -> Udp = Udp(_udp(port))

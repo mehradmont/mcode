@@ -1,0 +1,117 @@
+{
+ "function": {
+  "prefix": "func",
+  "body": [
+   "func ${1:name}(${2:value}: ${3:text}) -> ${4:text}",
+   "\treturn $0"
+  ]
+ },
+ "short function": {
+  "prefix": "funce",
+  "body": [
+   "func ${1:name}(${2:x}) = $0"
+  ]
+ },
+ "if": {
+  "prefix": "if",
+  "body": [
+   "if ${1:condition}",
+   "\t$0"
+  ]
+ },
+ "if else": {
+  "prefix": "ifelse",
+  "body": [
+   "if ${1:condition}",
+   "\t$2",
+   "else",
+   "\t$0"
+  ]
+ },
+ "for": {
+  "prefix": "for",
+  "body": [
+   "for ${1:item} in ${2:list}",
+   "\t$0"
+  ]
+ },
+ "while": {
+  "prefix": "while",
+  "body": [
+   "while ${1:condition}",
+   "\t$0"
+  ]
+ },
+ "repeat": {
+  "prefix": "repeat",
+  "body": [
+   "repeat ${1:10}",
+   "\t$0"
+  ]
+ },
+ "type": {
+  "prefix": "type",
+  "body": [
+   "type ${1:Name}",
+   "\t${2:field}: ${3:text}",
+   "\tfunc ${4:describe}() -> text = \"{my.${2:field}}\"$0"
+  ]
+ },
+ "choice": {
+  "prefix": "choice",
+  "body": [
+   "choice ${1:Name}",
+   "\t${2:First}",
+   "\t${3:Second}(${4:value}: ${5:int})$0"
+  ]
+ },
+ "match": {
+  "prefix": "match",
+  "body": [
+   "match ${1:value}",
+   "\t${2:1} -> $3",
+   "\telse -> $0"
+  ]
+ },
+ "try": {
+  "prefix": "try",
+  "body": [
+   "try",
+   "\t$1",
+   "catch e",
+   "\tsay \"problem: {e.message}\"$0"
+  ]
+ },
+ "test": {
+  "prefix": "test",
+  "body": [
+   "test \"${1:name}\"",
+   "\tassert ${0:1 + 1 == 2}"
+  ]
+ },
+ "window": {
+  "prefix": "window",
+  "body": [
+   "use gui",
+   "",
+   "let w = gui.window(\"${1:Hello}\", 360, 220)",
+   "let name = w.input()",
+   "let answer = w.label()",
+   "w.button(\"${2:Say hello}\") do",
+   "\tanswer.set_text(\"Hello, {name.text()}!\")",
+   "w.run()",
+   "$0"
+  ]
+ },
+ "web app": {
+  "prefix": "webapp",
+  "body": [
+   "use web",
+   "",
+   "let app = web.app()",
+   "app.get(\"/\", _ -> \"${1:Hello}\")",
+   "$0",
+   "app.run(8080)"
+  ]
+ }
+}

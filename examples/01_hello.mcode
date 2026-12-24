@@ -1,0 +1,59 @@
+# A short tour of Mcode. Press Run (F5) and compare the output with the code.
+
+say "Hello, world!"
+
+# Values: 'let' never changes, 'var' can change
+let name = "Sara"
+var age = 24
+age += 1
+say "{name} is {age} years old"
+
+# Choosing
+if age >= 18 and name != ""
+    say "welcome"
+else
+    say "too young"
+
+# Repeating
+for i in 1..3
+    say "round {i}"
+
+# Lists and maps
+let fruits = ["apple", "banana", "cherry"]
+fruits.add("mango")
+for i, f in fruits
+    say "{i + 1}. {f.upper()}"
+
+let prices = {"apple": 3, "banana": 2}
+prices["cherry"] = 9
+say "a cherry costs {prices["cherry"]}, a kiwi costs {prices.get("kiwi") or 0}"
+
+# Functions, short and long
+func square(n: int) = n * n
+
+func average(numbers: [float]) -> float
+    if numbers.is_empty()
+        return 0.0
+    return numbers.sum() / numbers.length()
+
+say square(12), average([1.5, 2.5, 5])
+
+# Working with whole lists
+let even_squares = [n * n for n in 1..10 if n % 2 == 0]
+say even_squares, even_squares.sum()
+say fruits.filter(f -> f.length() > 5).map(f -> f.title()).sort()
+
+# Your own types
+type Pet
+    name: text
+    kind = "cat"
+    func speak() -> text = if my.kind == "cat" then "{my.name}: meow" else "{my.name}: woof"
+
+for p in [Pet("Mimi"), Pet("Rex", kind: "dog")]
+    say p.speak()
+
+# Problems can be caught
+try
+    say int("not a number")
+catch problem
+    say "oops: {problem.message}"

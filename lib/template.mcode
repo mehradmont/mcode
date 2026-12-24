@@ -1,0 +1,168 @@
+## Fills text templates with values: loops, conditions, safe HTML
+use html
+use files
+
+# {{ name }}  {{ raw name }}  {% if x %} {% else %} {% end %}  {% for x in xs %} {% end %}
+type _Part
+    kind: text
+    code: text = ""
+    name: text = ""
+    inside: [_Part] = []
+    other: [_Part] = []
+
+type Template
+    _parts: [_Part]
+    safe: bool
+    ## Fills in the values: t.fill(\{"name": "Ali"})
+    func fill(values: any) -> text
+        let out: [text] = []
+        _run(my._parts, [values], my.safe, out)
+        return out.join("")
+
+type _Source
+    tokens: [(text, text)]
+    at = 0
+    func parts(until: [text]) -> [_Part]
+        let out: [_Part] = []
+        while my.at < my.tokens.length()
+            let (kind, code) = my.tokens[my.at]
+            my.at += 1
+            if kind == "text"
+                out.add(_Part("text", code))
+                continue
+            if kind == "value"
+                out.add(if code.starts_with("raw ") then _Part("raw", code.drop(4).trim()) else _Part("value", code))
+                continue
+            let word = code.before(" ")
+            if word in until
+                my.at -= 1
+                return out
+            if word == "if"
+                let p = _Part("if", code.drop(2).trim())
+                out.add(p)
+                p.inside = me.parts(["else", "end"])
+                if me.word() == "else"
+                    my.at += 1
+                    p.other = me.parts(["end"])
+                me.end("if")
+            else if word == "for"
+                let p = _Part("for", code.after(" in ").trim(), code.drop(3).before(" in ").trim())
+                if p.code.is_empty() or p.name.is_empty()
+                    fail error("write: \{% for item in items %\}", kind: "template")
+                out.add(p)
+                p.inside = me.parts(["else", "end"])
+                if me.word() == "else"
+                    my.at += 1
+                    p.other = me.parts(["end"])
+                me.end("for")
+            else
+                fail error("unknown template command '{code}'", kind: "template")
+        return out
+    func word() -> text = if my.at < my.tokens.length() and my.tokens[my.at].0 == "command" then my.tokens[my.at].1.before(" ") else ""
+    func end(name: text)
+        if me.word() != "end"
+            fail error("\{% end %\} is missing for '{name}'", kind: "template")
+        my.at += 1
+
+func _lookup(code: text, scope: [any]) -> any
+    let c = code.trim()
+    if c.starts_with("\"") and c.ends_with("\"")
+        return c.slice(1, -1)
+    if c.is_number()
+        return if c.to_int() != none then c.to_int()! else c.to_float()!
+    let names = c.split(".")
+    var v: any = none
+    for i in scope.length() - 1..0 by -1
+        if scope[i] is map and scope[i].has(names[0])
+            v = scope[i][names[0]]
+            break
+    for n in names.drop(1)
+        if v == none
+            return none
+        if n == "length"
+            v = v.length()
+        else if v is list
+            v = v.get(int(n))
+        else
+            v = v[n]
+    return v
+func _true(v: any) -> bool
+    if v == none or v == false
+        return false
+    if v is text or v is list or v is map
+        return v.length() > 0
+    return v != 0
+func _test(code: text, scope: [any]) -> bool
+    if " or " in code
+        return code.split(" or ").any(c -> _test(c, scope))
+    if " and " in code
+        return code.split(" and ").all(c -> _test(c, scope))
+    let c = code.trim()
+    if c.starts_with("not ")
+        return not _test(c.drop(4), scope)
+    for op in ["==", "!=", ">=", "<=", ">", "<"]
+        if " {op} " in c
+            let a = _lookup(c.before(" {op} "), scope)
+            let b = _lookup(c.after(" {op} "), scope)
+            if op == "=="
+                return a == b
+            if op == "!="
+                return a != b
+            if a == none or b == none
+                return false
+            return if op == ">=" then a >= b else if op == "<=" then a <= b else if op == ">" then a > b else a < b
+    return _true(_lookup(c, scope))
+func _run(parts: [_Part], scope: [any], safe: bool, out: [text])
+    for p in parts
+        match p.kind
+            "text" -> out.add(p.code)
+            "value", "raw"
+                let v = _lookup(p.code, scope)
+                let t = if v == none then "" else text(v)
+                out.add(if safe and p.kind == "value" then html.escape(t) else t)
+            "if" -> _run(if _test(p.code, scope) then p.inside else p.other, scope, safe, out)
+            else
+                let v = _lookup(p.code, scope)
+                if not _true(v)
+                    _run(p.other, scope, safe, out)
+                else
+                    let two = p.name.split(",").map(n -> n.trim())
+                    let ks: [any] = if v is map then [k for k in v.keys()] else [i for i in 0..<v.length()]
+                    for i, k in ks
+                        let s: {text: any} = {"number": i + 1, "first": i == 0, "last": i == ks.length() - 1}
+                        if two.length() > 1
+                            s[two[0]] = k
+                            s[two[1]] = v[k]
+                        else
+                            s[two[0]] = if v is map then k else v[i]
+                        _run(p.inside, scope + [s], safe, out)
+
+## Prepares a template. In a safe template values cannot add HTML code.
+func compile(source: text, safe: bool = true) -> Template
+    let tokens: [(text, text)] = []
+    var rest = source
+    while not rest.is_empty()
+        let a = rest.index_of("\{\{")
+        let b = rest.index_of("\{%")
+        let i = if a < 0 then b else if b < 0 then a else min(a, b)
+        if i < 0
+            tokens.add(("text", rest))
+            break
+        if i > 0
+            tokens.add(("text", rest.slice(0, i)))
+        let end = if i == a then "\}\}" else "%\}"
+        let j = rest.find(end, i)
+        if j == none
+            fail error("'{end}' is missing in the template", kind: "template")
+        tokens.add((if i == a then "value" else "command", rest.slice(i + 2, j).trim()))
+        rest = rest.slice(j + 2)
+        # a command alone on its line leaves no empty line
+        if i == b and rest.starts_with("\n") and (tokens.length() < 2 or tokens[-2].1.ends_with("\n") or tokens[-2].0 == "command")
+            rest = rest.drop(1)
+    let s = _Source(tokens)
+    let ps = s.parts([])
+    return Template(ps, safe)
+## Fills a template: template.fill("Hi \{\{ name \}\}", \{"name": "Ali"})
+func fill(source: text, values: any, safe: bool = true) -> text = compile(source, safe).fill(values)
+## Fills a template that is stored in a file.
+func fill_file(file: text, values: any, safe: bool = true) -> text = compile(files.read(file), safe).fill(values)

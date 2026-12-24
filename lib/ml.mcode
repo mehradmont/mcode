@@ -1,0 +1,214 @@
+## Machine learning: regression, neighbours, clusters, trees and neural networks
+use random
+use matrix
+
+extern func _exp(x: float) -> float = "exp"
+extern func _tanh(x: float) -> float = "tanh"
+
+func distance(a: [float], b: [float]) -> float
+    var s = 0.0
+    for i in 0..<a.length()
+        s += (a[i] - b[i]) ** 2
+    return s ** 0.5
+## Splits data into a part for learning and a part for testing.
+func split<T>(data: [T], test_part: float = 0.2) -> ([T], [T])
+    let d = random.shuffle(data)
+    let n = round(d.length() * (1 - test_part))
+    return (d.take(n), d.drop(n))
+## The share of right answers.
+func accuracy<T>(right: [T], guessed: [T]) -> float = right.zip(guessed).count(p -> p.0 == p.1) / max(right.length(), 1)
+func mean_error(right: [float], guessed: [float]) -> float = right.zip(guessed).map(p -> abs(p.0 - p.1)).sum() / max(right.length(), 1)
+
+## Brings every column to average 0 and deviation 1.
+type Scaler
+    means: [float]
+    spreads: [float]
+    func apply(rows: [[float]]) -> [[float]] = [[(x - my.means[i]) / my.spreads[i] for i, x in r] for r in rows]
+func scaler(rows: [[float]]) -> Scaler
+    let ms: [float] = []
+    let ss: [float] = []
+    for c in 0..<rows[0].length()
+        let xs = rows.map(r -> r[c])
+        let m = xs.average()
+        ms.add(m)
+        let s = (xs.map(x -> (x - m) ** 2).sum() / xs.length()) ** 0.5
+        ss.add(if s == 0 then 1.0 else s)
+    return Scaler(ms, ss)
+
+## Predicts numbers with a weighted sum.
+type LinearModel
+    weights: [float]
+    start: float
+    func predict(x: [float]) -> float
+        var s = my.start
+        for i, w in my.weights
+            s += w * x[i]
+        return s
+## Learns a linear model with least squares.
+func linear(rows: [[float]], values: [float]) -> LinearModel
+    let x = matrix.of([[1.0] + r for r in rows])
+    let t = x.transpose()
+    let a = t * x
+    for i in 0..<a.rows
+        a.set(i, i, a.at(i, i) + 1e-9)
+    let w = a.solve(t * matrix.column(values)).data
+    return LinearModel(w.drop(1), w[0])
+
+## Predicts the chance (0 to 1) that something is true.
+type LogisticModel
+    weights: [float]
+    start: float
+    func chance(x: [float]) -> float
+        var s = my.start
+        for i, w in my.weights
+            s += w * x[i]
+        return 1 / (1 + _exp(-s))
+    func predict(x: [float]) -> bool = me.chance(x) >= 0.5
+func logistic(rows: [[float]], answers: [bool], rounds: int = 500, speed: float = 0.1) -> LogisticModel
+    let m = LogisticModel(list_of(rows[0].length(), 0.0), 0.0)
+    repeat rounds
+        for i, r in rows
+            let e = (if answers[i] then 1.0 else 0.0) - m.chance(r)
+            m.start += speed * e
+            for j, v in r
+                m.weights[j] += speed * e * v
+    return m
+
+## Answers like the most similar known examples.
+type Neighbours<T>
+    rows: [[float]]
+    answers: [T]
+    count: int
+    func predict(x: [float]) -> T
+        let near = my.rows.indexed().sort_by(p -> distance(p.1, x)).take(my.count)
+        let votes: {T: int} = {}
+        for p in near
+            votes[my.answers[p.0]] = votes.get_or(my.answers[p.0], 0) + 1
+        return votes.pairs().max_by(v -> v.1)!.0
+func neighbours<T>(rows: [[float]], answers: [T], count: int = 3) -> Neighbours<T> = Neighbours(rows, answers, count)
+
+## Groups points around k centers.
+type Clusters
+    centers: [[float]]
+    ## The group number of every point.
+    groups: [int]
+    func predict(x: [float]) -> int = my.centers.indexed().min_by(p -> distance(p.1, x))!.0
+func clusters(rows: [[float]], k: int, rounds: int = 100) -> Clusters
+    # far apart starting points work best
+    let cs = [random.pick(rows)]
+    while cs.length() < k
+        let d = rows.map(r -> cs.map(c -> distance(r, c)).min()! ** 2)
+        cs.add(if d.sum() == 0 then random.pick(rows) else random.weighted(rows, d))
+    let m = Clusters(cs, list_of(rows.length(), -1))
+    repeat rounds
+        var moved = false
+        for i, r in rows
+            let g = m.predict(r)
+            if g != m.groups[i]
+                m.groups[i] = g
+                moved = true
+        if not moved
+            break
+        for g in 0..<k
+            let mine = [r for i, r in rows if m.groups[i] == g]
+            if not mine.is_empty()
+                m.centers[g] = [mine.map(r -> r[c]).average() for c in 0..<rows[0].length()]
+    return m
+
+## Decides by asking questions about the values.
+type Tree<T>
+    _feature = -1
+    _limit = 0.0
+    _answer: T
+    _low: Tree<T>? = none
+    _high: Tree<T>? = none
+    func predict(x: [float]) -> T
+        let l = my._low
+        let h = my._high
+        if l == none or h == none
+            return my._answer
+        return if x[my._feature] <= my._limit then l.predict(x) else h.predict(x)
+    func depth() -> int = if my._low == none then 1 else 1 + max(my._low!.depth(), my._high!.depth())
+func _mix<T>(ys: [T]) -> float
+    let n: {T: int} = {}
+    for y in ys
+        n[y] = n.get_or(y, 0) + 1
+    var s = 1.0
+    for c in n.values()
+        s -= (c / ys.length()) ** 2
+    return s
+func tree<T>(rows: [[float]], answers: [T], max_depth: int = 8) -> Tree<T>
+    let n: {T: int} = {}
+    for y in answers
+        n[y] = n.get_or(y, 0) + 1
+    let t = Tree(-1, 0.0, n.pairs().max_by(p -> p.1)!.0)
+    if max_depth <= 1 or n.length() == 1
+        return t
+    var best = _mix(answers) - 1e-9
+    for f in 0..<rows[0].length()
+        let vs = rows.map(r -> r[f]).unique().sort()
+        for i in 1..<vs.length()
+            let limit = (vs[i - 1] + vs[i]) / 2
+            let a = [y for j, y in answers if rows[j][f] <= limit]
+            let b = [y for j, y in answers if rows[j][f] > limit]
+            let s = (_mix(a) * a.length() + _mix(b) * b.length()) / answers.length()
+            if s < best
+                best = s
+                t._feature = f
+                t._limit = limit
+    if t._feature >= 0
+        let f = t._feature
+        let q = t._limit
+        t._low = tree([r for r in rows if r[f] <= q], [y for j, y in answers if rows[j][f] <= q], max_depth - 1)
+        t._high = tree([r for r in rows if r[f] > q], [y for j, y in answers if rows[j][f] > q], max_depth - 1)
+    return t
+
+## A neural network: let n = ml.network([2, 8, 1]); n.learn(inputs, outputs)
+type Network
+    sizes: [int]
+    _w: [[float]] = []
+    _values: [[float]] = []
+    func init()
+        my._w = []
+        my._values = my.sizes.map(s -> list_of(s, 0.0))
+        for i in 1..<my.sizes.length()
+            let n = (my.sizes[i - 1] + 1) * my.sizes[i]
+            my._w.add([random.normal(0.0, 1.0 / my.sizes[i - 1] ** 0.5) for _ in 0..<n])
+    ## The outputs (between 0 and 1) for some inputs.
+    func predict(x: [float]) -> [float]
+        my._values[0] = x
+        for l in 0..<my._w.length()
+            let a = my._values[l]
+            let b = my._values[l + 1]
+            let w = my._w[l]
+            let n = a.length()
+            let last = l == my._w.length() - 1
+            for j in 0..<b.length()
+                var s = w[j * (n + 1) + n]
+                for i in 0..<n
+                    s += a[i] * w[j * (n + 1) + i]
+                b[j] = if last then 1 / (1 + _exp(-s)) else _tanh(s)
+        return my._values[-1].copy()
+    ## Learns from examples and returns the average error at the end.
+    func learn(inputs: [[float]], outputs: [[float]], rounds: int = 1000, speed: float = 0.3) -> float
+        var err = 0.0
+        repeat rounds
+            err = 0.0
+            for k in random.shuffle([i for i in 0..<inputs.length()])
+                let o = me.predict(inputs[k])
+                var d = [outputs[k][i] - v for i, v in o]
+                for v in d
+                    err += v * v
+                for l in my._w.length() - 1..0 by -1
+                    let a = my._values[l]
+                    let w = my._w[l]
+                    let n = a.length()
+                    let back = list_of(n, 0.0)
+                    for j, e in d
+                        for i in 0..<n
+                            back[i] += e * w[j * (n + 1) + i]
+                            w[j * (n + 1) + i] += speed * e * a[i]
+                        w[j * (n + 1) + n] += speed * e
+                    d = [e * (1 - a[i] * a[i]) for i, e in back]
+        return err / max(inputs.length(), 1)
+func network(sizes: [int]) -> Network = Network(sizes)

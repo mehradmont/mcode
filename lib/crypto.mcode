@@ -1,0 +1,49 @@
+## Hashes, encryption and secure random numbers
+
+extern func _hash(kind: int, b: bytes) -> bytes = "cr_hash"
+extern func _hmac(kind: int, key: bytes, b: bytes) -> bytes = "cr_hmac"
+extern func _pbkdf2(p: bytes, salt: bytes, n: int, len: int) -> bytes = "cr_pbkdf2"
+extern func _aes(key: bytes, iv: bytes, b: bytes) -> bytes = "cr_aes_ctr"
+extern func _b64e(b: bytes, url: bool) -> text = "b64_encode"
+extern func _b64d(t: text) -> bytes = "b64_decode"
+extern func _random(n: int) -> bytes = "cr_random"
+
+## The SHA-256 hash of a text or bytes, as hexadecimal text.
+func sha256(data) -> text = _hash(2, bytes(data)).to_hex()
+func sha512(data) -> text = _hash(3, bytes(data)).to_hex()
+## SHA-1 (only for old formats, no longer safe).
+func sha1(data) -> text = _hash(1, bytes(data)).to_hex()
+## MD5 (only for checksums, no longer safe).
+func md5(data) -> text = _hash(0, bytes(data)).to_hex()
+func sha256_bytes(data: bytes) -> bytes = _hash(2, data)
+func sha1_bytes(data: bytes) -> bytes = _hash(1, data)
+## A keyed hash that proves who made a message.
+func hmac(key, data) -> text = _hmac(2, bytes(key), bytes(data)).to_hex()
+func hmac_bytes(key: bytes, data: bytes) -> bytes = _hmac(2, key, data)
+## Random bytes that nobody can guess.
+func random_bytes(count: int) -> bytes = _random(count)
+## A random secret for sessions and links.
+func token(count: int = 32) -> text = _b64e(_random(count), true)
+## Compares two secrets without leaking their contents through timing.
+extern func same(a: bytes, b: bytes) -> bool = "cr_same"
+## Derives a key from a password.
+func derive_key(password: text, salt: bytes, rounds: int = 200000, length: int = 32) -> bytes = _pbkdf2(bytes(password), salt, rounds, length)
+
+## Locks text with a password (AES-256 with a check against changes).
+func encrypt(message: text, password: text) -> text = _b64e(encrypt_bytes(bytes(message), password), false)
+## Opens text that was locked with 'encrypt'.
+func decrypt(code: text, password: text) -> text = text(decrypt_bytes(_b64d(code), password))
+func encrypt_bytes(data: bytes, password: text) -> bytes
+    let salt = _random(16)
+    let iv = _random(16)
+    let key = derive_key(password, salt, length: 64)
+    let out = salt.plus(iv).plus(_aes(key.slice(0, 32), iv, data))
+    return out.plus(_hmac(2, key.slice(32), out))
+func decrypt_bytes(data: bytes, password: text) -> bytes
+    let n = data.length()
+    if n < 64
+        fail error("this is not data made by 'encrypt'", kind: "crypto")
+    let key = derive_key(password, data.slice(0, 16), length: 64)
+    if not same(_hmac(2, key.slice(32), data.slice(0, n - 32)), data.slice(n - 32))
+        fail error("the password is wrong or the data was changed", kind: "crypto")
+    return _aes(key.slice(0, 32), data.slice(16, 32), data.slice(32, n - 32))

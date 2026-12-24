@@ -1,0 +1,137 @@
+## Persian text: digits, numbers in words, cleaning, letter joining
+
+## Replaces 0-9 with ۰-۹.
+func digits(value) -> text = [if c >= "0" and c <= "9" and c.byte_length() == 1 then "۰۱۲۳۴۵۶۷۸۹"[int(c)] else c for c in text(value)].join("")
+## Replaces ۰-۹ and ٠-٩ with 0-9.
+func english_digits(source: text) -> text = [if c.is_digit() then text(int(c)) else c for c in source].join("")
+## A number with separators and Persian digits: ۱٬۲۳۴٬۵۶۷
+func number(value: int) -> text = digits("{value:,}").replace(",", "٬")
+## Uses the Persian letters ی and ک, and removes extra spaces.
+func clean(source: text) -> text
+    var t = source.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک").replace("ة", "ه").replace("ـ", "")
+    while "  " in t
+        t = t.replace("  ", " ")
+    return t.trim()
+
+let _ones = ["صفر", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده", "یازده", "دوازده", "سیزده", "چهارده", "پانزده", "شانزده", "هفده", "هجده", "نوزده"]
+let _tens = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"]
+let _hundreds = ["", "صد", "دویست", "سیصد", "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد", "نهصد"]
+let _groups = ["", " هزار", " میلیون", " میلیارد", " تریلیون", " کوادریلیون", " کوینتیلیون"]
+## A number in words: words(123) is "صد و بیست و سه".
+func words(value: int) -> text
+    if value < 0
+        return "منفی " + words(-value)
+    if value < 20
+        return _ones[value]
+    let parts: [text] = []
+    var n = value
+    var g = 0
+    while n > 0
+        let p = n % 1000
+        if p > 0
+            let w: [text] = []
+            if p >= 100
+                w.add(_hundreds[p // 100])
+            if p % 100 >= 20
+                w.add(_tens[p % 100 // 10])
+                if p % 10 > 0
+                    w.add(_ones[p % 10])
+            else if p % 100 > 0
+                w.add(_ones[p % 100])
+            parts.add(if p == 1 and g == 1 then "هزار" else w.join(" و ") + _groups[g])
+        n = n // 1000
+        g += 1
+    return parts.reverse().join(" و ")
+
+# isolated, end, start, middle
+let _forms: {int: [int]} = {0x622: [0xfe81, 0xfe82, 0, 0], 0x623: [0xfe83, 0xfe84, 0, 0], 0x624: [0xfe85, 0xfe86, 0, 0], 0x625: [0xfe87, 0xfe88, 0, 0], 0x626: [0xfe89, 0xfe8a, 0xfe8b, 0xfe8c], 0x627: [0xfe8d, 0xfe8e, 0, 0], 0x628: [0xfe8f, 0xfe90, 0xfe91, 0xfe92], 0x629: [0xfe93, 0xfe94, 0, 0], 0x62a: [0xfe95, 0xfe96, 0xfe97, 0xfe98], 0x62b: [0xfe99, 0xfe9a, 0xfe9b, 0xfe9c], 0x62c: [0xfe9d, 0xfe9e, 0xfe9f, 0xfea0], 0x62d: [0xfea1, 0xfea2, 0xfea3, 0xfea4], 0x62e: [0xfea5, 0xfea6, 0xfea7, 0xfea8], 0x62f: [0xfea9, 0xfeaa, 0, 0], 0x630: [0xfeab, 0xfeac, 0, 0], 0x631: [0xfead, 0xfeae, 0, 0], 0x632: [0xfeaf, 0xfeb0, 0, 0], 0x633: [0xfeb1, 0xfeb2, 0xfeb3, 0xfeb4], 0x634: [0xfeb5, 0xfeb6, 0xfeb7, 0xfeb8], 0x635: [0xfeb9, 0xfeba, 0xfebb, 0xfebc], 0x636: [0xfebd, 0xfebe, 0xfebf, 0xfec0], 0x637: [0xfec1, 0xfec2, 0xfec3, 0xfec4], 0x638: [0xfec5, 0xfec6, 0xfec7, 0xfec8], 0x639: [0xfec9, 0xfeca, 0xfecb, 0xfecc], 0x63a: [0xfecd, 0xfece, 0xfecf, 0xfed0], 0x640: [0x640, 0x640, 0x640, 0x640], 0x641: [0xfed1, 0xfed2, 0xfed3, 0xfed4], 0x642: [0xfed5, 0xfed6, 0xfed7, 0xfed8], 0x643: [0xfed9, 0xfeda, 0xfedb, 0xfedc], 0x644: [0xfedd, 0xfede, 0xfedf, 0xfee0], 0x645: [0xfee1, 0xfee2, 0xfee3, 0xfee4], 0x646: [0xfee5, 0xfee6, 0xfee7, 0xfee8], 0x647: [0xfee9, 0xfeea, 0xfeeb, 0xfeec], 0x648: [0xfeed, 0xfeee, 0, 0], 0x649: [0xfeef, 0xfef0, 0, 0], 0x64a: [0xfef1, 0xfef2, 0xfef3, 0xfef4], 0x67e: [0xfb56, 0xfb57, 0xfb58, 0xfb59], 0x686: [0xfb7a, 0xfb7b, 0xfb7c, 0xfb7d], 0x698: [0xfb8a, 0xfb8b, 0, 0], 0x6a9: [0xfb8e, 0xfb8f, 0xfb90, 0xfb91], 0x6af: [0xfb92, 0xfb93, 0xfb94, 0xfb95], 0x6cc: [0xfbfc, 0xfbfd, 0xfbfe, 0xfbff]}
+func _mark(c: int) -> bool = c >= 0x64b and c <= 0x65f or c == 0x670
+func is_right_to_left(source: text) -> bool
+    for ch in source
+        let c = ch.code()
+        if c >= 0x590 and c < 0x8ff or c >= 0xfb1d and c < 0xfeff
+            return true
+        if ch.is_letter()
+            return false
+    return false
+## Joins the letters the way they are written (for programs that draw letter by letter).
+func join_letters(source: text) -> text
+    let cs = source.chars().map(c -> c.code())
+    let out: [int] = []
+    var i = 0
+    func right(k: int) -> bool
+        var j = k
+        while j >= 0 and _mark(cs[j])
+            j -= 1
+        return j >= 0 and cs[j] in _forms and _forms[cs[j]][2] != 0
+    func left(k: int) -> bool
+        var j = k
+        while j < cs.length() and _mark(cs[j])
+            j += 1
+        return j < cs.length() and cs[j] in _forms
+    while i < cs.length()
+        let c = cs[i]
+        if c not in _forms
+            if c != 0x200c and c != 0x200d
+                out.add(c)
+            i += 1
+            continue
+        let f = _forms[c]
+        let r = right(i - 1)
+        if c == 0x644 and i + 1 < cs.length() and cs[i + 1] in [0x622, 0x623, 0x625, 0x627]
+            let base = {0x622: 0xfef5, 0x623: 0xfef7, 0x625: 0xfef9, 0x627: 0xfefb}[cs[i + 1]]
+            out.add(if r then base + 1 else base)
+            i += 2
+            continue
+        let l = f[2] != 0 and left(i + 1)
+        out.add(if r and l then f[3] else if r then f[1] else if l then f[2] else f[0])
+        i += 1
+    return out.map(c -> char(c)).join("")
+## The text in the order in which it is drawn from left to right, with joined letters.
+func visual(source: text) -> text
+    if not source.chars().any(c -> c.code() >= 0x590 and c.code() < 0x8ff)
+        return source
+    let rtl = is_right_to_left(source)
+    # 0 neutral, 1 right to left, 2 left to right, 3 number
+    let cs = join_letters(source).chars()
+    let kinds = cs.map(c -> _kind(c))
+    # the point in 1.5 and the colon in 12:30 belong to the number
+    for i in 1..<cs.length() - 1
+        if kinds[i] == 0 and kinds[i - 1] == 3 and kinds[i + 1] == 3 and cs[i] in ".,:/٫٬"
+            kinds[i] = 3
+    # neutral characters between two parts of the same direction belong to them
+    let base = if rtl then 1 else 2
+    let dir = kinds.map(k -> if k == 3 then 2 else k)
+    var i = 0
+    var before = base
+    while i < dir.length()
+        if dir[i] != 0
+            before = if kinds[i] == 3 and rtl then 1 else dir[i]
+            i += 1
+            continue
+        var j = i
+        while j < dir.length() and dir[j] == 0
+            j += 1
+        let after = if j < dir.length() then (if kinds[j] == 3 and rtl then 1 else dir[j]) else base
+        for k in i..<j
+            dir[k] = if before == after then before else base
+        i = j
+    let runs: [(int, [text])] = []
+    for k, c in cs
+        if runs.is_empty() or runs[-1].0 != dir[k]
+            runs.add((dir[k], []))
+        runs[-1].1.add(c)
+    let out: [text] = []
+    for (d, r) in (if rtl then runs.reverse() else runs)
+        out.add(if d == 1 then r.reverse().map(c -> _mirror(c)).join("") else r.join(""))
+    return out.join("")
+func _kind(c: text) -> int
+    let k = c.code()
+    if k >= 0x590 and k < 0x660 and k != 0x60c or k >= 0x66e and k < 0x6f0 or k >= 0x6fa and k < 0x8ff or k >= 0xfb1d and k < 0xfeff
+        return 1
+    if c.is_digit()
+        return 3
+    return if c.is_letter() then 2 else 0
+func _mirror(c: text) -> text
+    let i = "()[]\{\}<>«»".index_of(c)
+    return if i < 0 then c else ")(][\}\{><»«"[i]

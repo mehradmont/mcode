@@ -1,0 +1,32 @@
+## Runs other programs and reads their output
+
+extern func _run(command: text, input: text, folder: text) -> [text] = "sys_run"
+extern func _start(command: text) -> int = "sys_start"
+extern func _kill(pid: int) -> bool = "sys_kill"
+
+type Result
+    ## The exit code; 0 means everything went well.
+    code: int
+    output: text
+    errors: text
+    func ok() -> bool = my.code == 0
+
+## Runs a command, waits for it and returns what it printed.
+func run(command: text, input: text = "", folder: text = "") -> Result
+    let r = _run(command, input, folder)
+    return Result(int(r[0]), r[1], r[2])
+## Runs a command and returns its output; fails when the command fails.
+func output(command: text) -> text
+    let r = run(command)
+    if r.code != 0
+        fail error("'{command}' ended with code {r.code}: {r.errors.trim()}", kind: "process")
+    return r.output
+## Starts a program without waiting and returns its process id.
+func start(command: text) -> int = _start(command)
+## Stops a process by its id.
+func stop(id: int) -> bool = _kill(id)
+## Puts quotes around an argument when it needs them.
+func quote(argument: text) -> text
+    if not argument.is_empty() and " " not in argument and "\"" not in argument
+        return argument
+    return "\"" + argument.replace("\"", "\\\"") + "\""

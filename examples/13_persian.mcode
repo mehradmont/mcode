@@ -1,0 +1,21 @@
+# نمونه‌ی فارسی: تاریخ شمسی، عدد به حروف، نمودار و پنجره
+use persian
+use jalali
+use gui
+
+let today = jalali.today()
+say "امروز {today.persian()} است"
+say "۱۴۰۵ به حروف: {persian.words(1405)}"
+say persian.number(1250000), "تومان"
+
+let w = gui.window("تبدیل عدد به حروف", 460, 260, rtl: true)
+w.title("تبدیل عدد به حروف")
+let entry = w.input("1405")
+let result = w.label("").font(16)
+
+func update()
+    let n = persian.english_digits(entry.text()).to_int()
+    result.set_text(if n == none then "لطفاً یک عدد بنویسید" else persian.words(n))
+entry.on_change(update)
+update()
+w.run()

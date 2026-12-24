@@ -1,0 +1,28 @@
+# Learns to tell three kinds of flowers apart, and learns XOR with a small network
+use ml
+use random
+
+random.seed(7)
+type Flower(kind: text, sizes: [float])
+
+# made-up measurements around a typical size for every kind
+let typical = {"rose": [5.0, 3.4, 1.5], "tulip": [5.9, 2.8, 4.3], "lily": [6.6, 3.0, 5.6]}
+let flowers: [Flower] = []
+for kind, sizes in typical
+    repeat 60
+        flowers.add(Flower(kind, sizes.map(s -> s + random.normal(0, 0.25))))
+random.shuffle(flowers)
+
+let (training, checking) = ml.split(flowers, 0.25)
+let tree = ml.tree(training.map(f -> f.sizes), training.map(f -> f.kind))
+let near = ml.neighbours(training.map(f -> f.sizes), training.map(f -> f.kind))
+let right = checking.map(f -> f.kind)
+say "decision tree: {ml.accuracy(right, checking.map(f -> tree.predict(f.sizes))) * 100:.1}% correct"
+say "neighbours:    {ml.accuracy(right, checking.map(f -> near.predict(f.sizes))) * 100:.1}% correct"
+say "a flower with [5.1, 3.5, 1.4] is a {tree.predict([5.1, 3.5, 1.4])}"
+
+let net = ml.network([2, 6, 1])
+let inputs = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+net.learn(inputs, [[0.0], [1.0], [1.0], [0.0]], rounds: 6000, speed: 0.8)
+for i in inputs
+    say "{round(i[0])} xor {round(i[1])} = {net.predict(i)[0]:.2}"

@@ -1,0 +1,167 @@
+## Doing several things at once: tasks, locks, channels
+
+extern func _start(f: func(), detached: bool) -> ptr = "th_start"
+extern func _join(t: ptr) = "th_join"
+extern func _done(t: ptr) -> bool = "th_done"
+extern func _new_lock() -> ptr = "lk_new"
+extern func _lock(l: ptr) = "lk_lock"
+extern func _unlock(l: ptr) = "lk_unlock"
+extern func _signal(l: ptr) = "lk_signal"
+extern func _wait(l: ptr, seconds: float) -> bool = "lk_wait"
+extern func _cores(w: int) -> int = "sys_number"
+extern func _sleep(s: float) = "sys_sleep"
+extern func _clock() -> float = "sys_clock"
+
+## Work that runs beside the rest of the program and has a result.
+type Task<T>
+    _handle: ptr
+    _box: [T]
+    ## Waits for the end and returns the result. An error inside the work appears here.
+    func wait() -> T
+        _join(my._handle)
+        return my._box[0]
+    func is_done() -> bool = _done(my._handle)
+
+## Work without a result.
+type Job
+    _handle: ptr
+    func wait() = _join(my._handle)
+    func is_done() -> bool = _done(my._handle)
+
+## Starts work with a result: let t = parallel.start(() -> slow(5)); say t.wait()
+func start<T>(work: () -> T) -> Task<T>
+    let box: [T] = []
+    return Task(_start(() -> box.add(work()), false), box)
+## Starts work without a result.
+func run(work: func()) -> Job = Job(_start(work, false))
+## Starts work that nobody waits for.
+func background(work: func())
+    _start(work, true)
+## Runs work after some seconds.
+func later(seconds: float, work: func())
+    background() do
+        _sleep(seconds)
+        work()
+
+## The number of processor cores.
+func cores() -> int = _cores(0)
+
+## Applies f to every item, using all processor cores. The order stays the same.
+func map<T, U>(items: [T], f: (T) -> U, workers: int = 0) -> [U]
+    let n = items.length()
+    let out: [[U]] = make_list(n, _ -> [])
+    let next = Counter()
+    let jobs: [Job] = []
+    repeat min(n, if workers > 0 then workers else cores())
+        let j = run() do
+            while true
+                let i = next.add(1) - 1
+                if i >= n
+                    break
+                out[i].add(f(items[i]))
+        jobs.add(j)
+    for j in jobs
+        j.wait()
+    return [x[0] for x in out]
+## Runs f for every item, using all processor cores.
+func each<T>(items: [T], f: func(T), workers: int = 0)
+    let next = Counter()
+    let jobs: [Job] = []
+    repeat min(items.length(), if workers > 0 then workers else cores())
+        let j = run() do
+            while true
+                let i = next.add(1) - 1
+                if i >= items.length()
+                    break
+                f(items[i])
+        jobs.add(j)
+    for j in jobs
+        j.wait()
+
+## Lets only one thread at a time do something: lock.use(() -> total += 1)
+type Lock
+    _l: ptr
+    func use(work: func())
+        _lock(my._l)
+        try
+            work()
+        finally
+            _unlock(my._l)
+    ## Like 'use', for work with a result.
+    func get<T>(work: () -> T) -> T
+        _lock(my._l)
+        try
+            return work()
+        finally
+            _unlock(my._l)
+    func acquire() = _lock(my._l)
+    func release() = _unlock(my._l)
+    ## Wakes everyone who waits. Call it between acquire and release.
+    func notify() = _signal(my._l)
+    ## Waits for 'notify'; false when the time is over. Call it between acquire and release.
+    func wait(seconds: float = -1.0) -> bool = _wait(my._l, seconds)
+func lock() -> Lock = Lock(_new_lock())
+
+## A number that several threads can change safely.
+type Counter
+    _value = 0
+    _l: ptr = _new_lock()
+    ## Adds and returns the new value.
+    func add(n: int = 1) -> int
+        _lock(my._l)
+        my._value += n
+        let v = my._value
+        _unlock(my._l)
+        return v
+    func value() -> int = me.add(0)
+
+## A pipe between threads. for x in channel reads until it is closed.
+type Channel<T>
+    _items: [T] = []
+    _at = 0
+    _limit = 0
+    _closed = false
+    _l: ptr = _new_lock()
+    ## Puts a value in; waits when the channel is full.
+    func send(value: T)
+        _lock(my._l)
+        while my._limit > 0 and my._items.length() - my._at >= my._limit and not my._closed
+            _wait(my._l, -1.0)
+        if my._closed
+            _unlock(my._l)
+            fail error("the channel is closed", kind: "channel")
+        my._items.add(value)
+        _signal(my._l)
+        _unlock(my._l)
+    ## Takes a value out; waits for one. none means the channel is closed and empty.
+    func receive(seconds: float = -1.0) -> T?
+        _lock(my._l)
+        let end = _clock() + seconds
+        while my._at >= my._items.length() and not my._closed
+            if seconds >= 0 and _clock() >= end
+                break
+            _wait(my._l, if seconds < 0 then -1.0 else max(end - _clock(), 0.001))
+        if my._at >= my._items.length()
+            _unlock(my._l)
+            return none
+        let v = my._items[my._at]
+        my._at += 1
+        if my._at > 1000 and my._at * 2 > my._items.length()
+            my._items = my._items.drop(my._at)
+            my._at = 0
+        _signal(my._l)
+        _unlock(my._l)
+        return v
+    func next() -> T? = me.receive()
+    func close()
+        _lock(my._l)
+        my._closed = true
+        _signal(my._l)
+        _unlock(my._l)
+    func length() -> int
+        _lock(my._l)
+        let n = my._items.length() - my._at
+        _unlock(my._l)
+        return n
+## Creates a channel: let c = parallel.channel<int>()
+func channel<T>(limit: int = 0) -> Channel<T> = Channel([], 0, limit)

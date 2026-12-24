@@ -1,0 +1,34 @@
+## Base64, hexadecimal, and checksums
+
+extern func _b64e(b: bytes, url: bool) -> text = "b64_encode"
+extern func _b64d(t: text) -> bytes = "b64_decode"
+extern func _crc(b: bytes) -> int = "ck_crc32"
+
+func to_base64(data: bytes) -> text = _b64e(data, false)
+func from_base64(code: text) -> bytes = _b64d(code)
+## Base64 that is safe inside web addresses.
+func to_base64url(data: bytes) -> text = _b64e(data, true)
+func to_hex(data: bytes) -> text = data.to_hex()
+func from_hex(code: text) -> bytes
+    let out = zero_bytes(0)
+    let c = code.lower().chars()
+    if c.length() % 2 != 0
+        fail error("hexadecimal text needs an even number of digits", kind: "value")
+    for i in 0..<c.length() by 2
+        let a = "0123456789abcdef".index_of(c[i])
+        let b = "0123456789abcdef".index_of(c[i + 1])
+        if a < 0 or b < 0
+            fail error("'{c[i]}{c[i + 1]}' is not hexadecimal", kind: "value")
+        out.add(a * 16 + b)
+    return out
+## A checksum that notices damaged data.
+func crc32(data: bytes) -> int = _crc(data)
+## The number behind text in another base: parse_base("ff", 16) is 255.
+func parse_base(digits: text, base: int) -> int
+    var r = 0
+    for c in digits.lower()
+        let d = "0123456789abcdefghijklmnopqrstuvwxyz".index_of(c)
+        if d < 0 or d >= base
+            fail error("'{digits}' is not a number in base {base}", kind: "value")
+        r = r * base + d
+    return r

@@ -1,0 +1,59 @@
+# Memory: globals, threads and deep structures survive garbage collection.
+use parallel
+
+let names = ["a", "b", "c"]
+let table = {"x": [1, 2], "y": [3]}
+var keep: [[int]] = []
+
+type Node
+    value: int
+    next: Node? = none
+
+func churn(n: int) -> int
+    var t = 0
+    for i in 1..n
+        let l = [i, i + 1]
+        let m = {"k": i}
+        t += l[1] - m["k"]
+    return t
+
+test "globals survive"
+    keep.add([1, 2, 3])
+    for i in 1..20
+        assert churn(100000) == 100000
+    assert names == ["a", "b", "c"] and table["x"] == [1, 2] and keep == [[1, 2, 3]]
+
+test "globals survive with threads"
+    let r = parallel.map([1, 2, 3, 4, 5, 6, 7, 8], _ -> churn(200000), workers: 8)
+    assert r.sum() == 1600000
+    assert names.join("") == "abc" and table["y"] == [3]
+
+test "long chains"
+    var head = Node(0)
+    for i in 1..300000
+        head = Node(i, head)
+    churn(300000)
+    var n = 0
+    var at: Node? = head
+    while at != none
+        n += 1
+        at = at.next
+    assert n == 300001
+
+func deep(n: int) -> int = if n == 0 then 0 else 1 + deep(n - 1)
+func endless(n: int) -> int = endless(n + 1) + 1
+
+test "deep recursion"
+    assert deep(200000) == 200000
+    let t = parallel.start(() -> deep(50000))
+    assert t.wait() == 50000
+
+test "long texts"
+    var s = ""
+    for i in 1..200000
+        s += "{i},"
+    assert s.split(",").length() == 200001 and s.ends_with("200000,")
+    var parts: [text] = []
+    for i in 1..100000
+        parts.add("x{i}")
+    assert parts.join("").length() == 588895

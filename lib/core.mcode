@@ -1,0 +1,678 @@
+## The core library. It is always available without 'use'.
+
+# ---------------------------------------------------------------- program
+
+## Writes text without starting a new line.
+func write(value)
+    _write(text(value))
+extern func _write(t: text) = "mc_write"
+extern func _read_line() -> text? = "mc_read_line"
+
+## Shows a question and returns the line the user types.
+func ask(question: text = "") -> text
+    _write(question)
+    let answer = _read_line()
+    if answer == none
+        fail error("the input has ended, but the program asked for more", kind: "input")
+    return answer
+
+## Reads one line of input, or none when the input has ended.
+func read_line() -> text? = _read_line()
+
+## Ends the program with an exit code.
+extern func exit(code: int = 0) = "mc_exit"
+
+## The arguments given to the program.
+extern func args() -> [text] = "mc_args"
+
+## Creates an error value for 'fail'.
+extern func error(message: text, kind: text = "error") -> error = "mc_error_new"
+
+## Collects unused memory right now (this normally happens by itself).
+extern func collect_garbage() = "GC_gcollect"
+
+# ---------------------------------------------------------------- numbers
+
+## The smaller of two values.
+func min<T>(a: T, b: T) -> T = if b < a then b else a
+## The larger of two values.
+func max<T>(a: T, b: T) -> T = if b > a then b else a
+## The distance of a number from zero.
+func abs<T>(x: T) -> T = if x < 0 then -x else x
+## Keeps x between low and high.
+func clamp<T>(x: T, low: T, high: T) -> T = if x < low then low else if x > high then high else x
+
+extern func _floor(x: float) -> float = "floor"
+extern func _ceil(x: float) -> float = "ceil"
+extern func _round(x: float) -> float = "round"
+extern func _pow(x: float, y: float) -> float = "pow"
+
+## The nearest whole number.
+func round(x: float) -> int = int(_round(x))
+## The largest whole number that is not above x.
+func floor(x: float) -> int = int(_floor(x))
+## The smallest whole number that is not below x.
+func ceil(x: float) -> int = int(_ceil(x))
+## Rounds to a number of decimal places.
+func round_to(x: float, digits: int) -> float
+    let p = _pow(10.0, float(digits))
+    return _round(x * p) / p
+
+## The length of a text, list, map or set.
+func len(x) = x.length()
+## Adds up all the numbers of a list.
+func sum<T>(xs: [T]) -> T = xs.sum()
+## A list of numbers from start up to (not including) stop.
+func range(start: int, stop: int? = none, step: int = 1) -> [int]
+    var a = start
+    var b = 0
+    if stop != none
+        b = stop
+    else
+        b = start
+        a = 0
+    let out: [int] = []
+    for i in a..<b by step
+        out.add(i)
+    return out
+
+func _range_list(a: int, b: int) -> [int]
+    let out: [int] = []
+    if b > a
+        out.reserve(b - a)
+    for i in a..<b
+        out.add(i)
+    return out
+
+func _index_error()
+    fail error("this position does not exist", kind: "index")
+
+extend int
+    ## The number as text.
+    func to_text() -> text = text(me)
+    func to_float() -> float = float(me)
+    ## Is the number even?
+    func is_even() -> bool = me % 2 == 0
+    func is_odd() -> bool = me % 2 != 0
+    ## The number in another base, such as 2 or 16.
+    func to_base(base: int) -> text
+        if base < 2 or base > 36
+            fail "the base must be between 2 and 36"
+        if me == 0
+            return "0"
+        let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        var n = abs(me)
+        var out = ""
+        while n > 0
+            out = digits[n % base] + out
+            n = n // base
+        return if me < 0 then "-" + out else out
+
+extend float
+    func to_text() -> text = text(me)
+    func to_int() -> int = int(me)
+    func round() -> int = round(me)
+    func floor() -> int = floor(me)
+    func ceil() -> int = ceil(me)
+    ## Is this 'not a number'?
+    func is_nan() -> bool = me != me
+
+extend bool
+    func to_text() -> text = text(me)
+
+## The text for a character code: char(65) is "A".
+extern func char(code: int) -> text = "mc_chr"
+
+# ---------------------------------------------------------------- text
+
+extend text
+    extern func _clen() -> int = "mc_text_length"
+    ## The number of characters.
+    func length() -> int = me._clen()
+    ## The number of bytes in UTF-8.
+    extern func byte_length() -> int = "mc_text_bytes"
+    func is_empty() -> bool = me.byte_length() == 0
+    ## Is the text empty or only spaces?
+    func is_blank() -> bool = me.trim().is_empty()
+    extern func upper() -> text = "mc_upper"
+    extern func lower() -> text = "mc_lower"
+    ## The text with a capital first letter.
+    func capitalize() -> text = if me.is_empty() then me else me[0].upper() + me.slice(1)
+    ## The text with every word capitalized.
+    func title() -> text = me.split(" ").map(w -> w.capitalize()).join(" ")
+    extern func _trim(side: int) -> text = "mc_trim"
+    ## Removes spaces and line ends from both ends.
+    func trim() -> text = me._trim(3)
+    func trim_start() -> text = me._trim(1)
+    func trim_end() -> text = me._trim(2)
+    extern func contains(part: text) -> bool = "mc_contains"
+    extern func starts_with(part: text) -> bool = "mc_starts"
+    extern func ends_with(part: text) -> bool = "mc_ends"
+    extern func _find(part: text, start: int) -> int = "mc_find"
+    extern func _find_last(part: text) -> int = "mc_find_last"
+    ## The position of a part, or none.
+    func find(part: text, start: int = 0) -> int?
+        let i = me._find(part, start)
+        return if i < 0 then none else i
+    func find_last(part: text) -> int?
+        let i = me._find_last(part)
+        return if i < 0 then none else i
+    ## The position of a part, or -1.
+    func index_of(part: text) -> int = me._find(part, 0)
+    ## How often a part occurs.
+    extern func count(part: text) -> int = "mc_count"
+    extern func _replace(old: text, new: text, times: int) -> text = "mc_replace"
+    ## Replaces every occurrence (or only the first 'times').
+    func replace(old: text, new: text, times: int = -1) -> text = me._replace(old, new, times)
+    func remove(part: text) -> text = me._replace(part, "", -1)
+    extern func _split(sep: text, max: int) -> [text] = "mc_split"
+    ## Splits the text at every separator.
+    func split(separator: text, max: int = -1) -> [text] = me._split(separator, max)
+    ## Splits at spaces and line ends, without empty parts.
+    extern func words() -> [text] = "mc_words"
+    extern func lines() -> [text] = "mc_lines"
+    ## The characters as a list.
+    func chars() -> [text] = me._split("", -1)
+    func to_list() -> [text] = me._split("", -1)
+    extern func _slice(a: int, b: int) -> text = "mc_text_sub"
+    ## The part from start up to (not including) stop. Negative counts from the end.
+    func slice(start: int, stop: int? = none) -> text = me._slice(start, stop or me._clen())
+    ## The first n characters.
+    func take(n: int) -> text = me._slice(0, max(n, 0))
+    ## Everything after the first n characters.
+    func drop(n: int) -> text = me._slice(max(n, 0), me._clen())
+    func first() -> text? = if me.is_empty() then none else me[0]
+    func last() -> text? = if me.is_empty() then none else me[-1]
+    ## The text before the first separator (all of it when missing).
+    func before(separator: text) -> text
+        let i = me._find(separator, 0)
+        return if i < 0 then me else me._slice(0, i)
+    ## The text after the first separator (empty when missing).
+    func after(separator: text) -> text
+        let i = me._find(separator, 0)
+        return if i < 0 then "" else me._slice(i + separator._clen(), me._clen())
+    ## The text between two parts, or none.
+    func between(left: text, right: text) -> text?
+        let i = me._find(left, 0)
+        if i < 0
+            return none
+        let a = i + left._clen()
+        let b = me._find(right, a)
+        return if b < 0 then none else me._slice(a, b)
+    ## The text repeated n times.
+    extern func repeat(n: int) -> text = "mc_repeat"
+    func times(n: int) -> text = me.repeat(n)
+    extern func reverse() -> text = "mc_reverse"
+    ## Fills up with spaces (or fill) on the left.
+    func pad_left(width: int, fill: text = " ") -> text = fill.repeat(width - me._clen()) + me
+    func pad_right(width: int, fill: text = " ") -> text = me + fill.repeat(width - me._clen())
+    func center(width: int, fill: text = " ") -> text
+        let n = max(width - me._clen(), 0)
+        return fill.repeat(n // 2) + me + fill.repeat(n - n // 2)
+    ## The character code of the first character.
+    extern func code() -> int = "mc_code"
+    extern func _to_int() -> int? = "mc_parse_int"
+    extern func _to_float() -> float? = "mc_parse_float"
+    ## The whole number in the text, or none.
+    func to_int() -> int? = me._to_int()
+    ## The number in the text, or none.
+    func to_float() -> float? = me._to_float()
+    func to_text() -> text = me
+    ## The UTF-8 bytes of the text.
+    func to_bytes() -> bytes = bytes(me)
+    extern func is_digit() -> bool = "mc_is_digit"
+    extern func is_letter() -> bool = "mc_is_letter"
+    extern func is_space() -> bool = "mc_is_space"
+    extern func is_upper() -> bool = "mc_is_upper"
+    extern func is_lower() -> bool = "mc_is_lower"
+    func is_number() -> bool = me._to_float() != none
+    ## The text in quotes, with special characters escaped.
+    extern func quote() -> text = "mc_quote"
+
+# ---------------------------------------------------------------- bytes
+
+extend bytes
+    extern func length() -> int = "mc_bytes_len"
+    func is_empty() -> bool = me.length() == 0
+    extern func add(value: int) = "mc_bytes_add"
+    extern func extend_with(other: bytes) = "mc_bytes_extend"
+    extern func _slice(a: int, b: int) -> bytes = "mc_bytes_slice"
+    func slice(start: int, stop: int? = none) -> bytes = me._slice(start, stop or me.length())
+    func plus(other: bytes) -> bytes
+        let r = me._slice(0, me.length())
+        r.extend_with(other)
+        return r
+    ## The bytes read as UTF-8 text.
+    func to_text() -> text = text(me)
+    func to_list() -> [int] = [b for b in me]
+    ## The bytes as hexadecimal digits.
+    func to_hex() -> text
+        let d = "0123456789abcdef"
+        var out = ""
+        for b in me
+            out += d[b >> 4] + d[b & 15]
+        return out
+
+## A block of n zero bytes.
+extern func zero_bytes(n: int) -> bytes = "mc_bytes_new"
+
+# ---------------------------------------------------------------- lists
+
+extend<T> [T]
+    ## Adds an item at the end.
+    extern func add(item: T) = "@add"
+    extern func _peek(i: int) -> T = "@peek"
+    extern func _poke(i: int, v: T) = "@poke"
+    ## The number of items.
+    extern func length() -> int = "@len"
+    func is_empty() -> bool = me.length() == 0
+    ## Adds all items of another list.
+    extern func add_all(other: [T]) = "@extend"
+    ## Inserts an item before a position.
+    extern func insert(at: int, item: T) = "@insert!"
+    ## Removes and returns the last item.
+    extern func pop() -> T = "@pop!"
+    ## Removes and returns the item at a position.
+    extern func remove_at(position: int) -> T = "@take!"
+    extern func clear() = "@clear"
+    extern func swap(a: int, b: int) = "@swap!"
+    extern func reserve(n: int) = "@reserve"
+    extern func resize(n: int, fill: T) = "@resize"
+    extern func _slice(a: int, b: int) -> [T] = "@slice"
+    ## The items from start up to (not including) stop.
+    func slice(start: int, stop: int? = none) -> [T] = me._slice(start, stop or me.length())
+    func take(n: int) -> [T] = me._slice(0, max(n, 0))
+    func drop(n: int) -> [T] = me._slice(max(n, 0), me.length())
+    func copy() -> [T] = me._slice(0, me.length())
+    func to_list() -> [T] = me
+    ## The item at a position, or none.
+    func get(i: int) -> T?
+        let j = if i < 0 then i + me.length() else i
+        return if j < 0 or j >= me.length() then none else me._peek(j)
+    func first() -> T? = if me.is_empty() then none else me._peek(0)
+    func last() -> T? = if me.is_empty() then none else me._peek(me.length() - 1)
+    func plus(other: [T]) -> [T]
+        let r = me.copy()
+        r.add_all(other)
+        return r
+    func times(n: int) -> [T]
+        let r: [T] = []
+        repeat n
+            r.add_all(me)
+        return r
+    ## Does the list hold this item?
+    func contains(item: T) -> bool
+        for x in me
+            if x == item
+                return true
+        return false
+    ## The position of an item, or none.
+    func find(item: T) -> int?
+        for i in 0..<me.length()
+            if me._peek(i) == item
+                return i
+        return none
+    func index_of(item: T) -> int = me.find(item) or -1
+    ## Removes the first equal item; tells whether it was there.
+    func remove(item: T) -> bool
+        let i = me.index_of(item)
+        if i < 0
+            return false
+        me.remove_at(i)
+        return true
+    ## Removes every item that fits the test.
+    func remove_if(test: (T) -> bool)
+        var n = 0
+        for x in me
+            if not test(x)
+                me._poke(n, x)
+                n += 1
+        while me.length() > n
+            me.pop()
+    ## A new list with f applied to every item.
+    func map<U>(f: (T) -> U) -> [U]
+        let out: [U] = []
+        out.reserve(me.length())
+        for x in me
+            out.add(f(x))
+        return out
+    ## Runs f for every item.
+    func each(f: func(T))
+        for x in me
+            f(x)
+    ## The items that fit the test.
+    func filter(test: (T) -> bool) -> [T]
+        let out: [T] = []
+        for x in me
+            if test(x)
+                out.add(x)
+        return out
+    func flat_map<U>(f: (T) -> [U]) -> [U]
+        let out: [U] = []
+        for x in me
+            out.add_all(f(x))
+        return out
+    ## Combines all items into one value, starting with 'start'.
+    func reduce<A>(start: A, f: (A, T) -> A) -> A
+        var acc = start
+        for x in me
+            acc = f(acc, x)
+        return acc
+    ## The first item that fits the test, or none.
+    func find_where(test: (T) -> bool) -> T?
+        for x in me
+            if test(x)
+                return x
+        return none
+    func any(test: (T) -> bool) -> bool
+        for x in me
+            if test(x)
+                return true
+        return false
+    func all(test: (T) -> bool) -> bool
+        for x in me
+            if not test(x)
+                return false
+        return true
+    func count(test: (T) -> bool) -> int
+        var n = 0
+        for x in me
+            if test(x)
+                n += 1
+        return n
+    func reverse() -> [T]
+        let out: [T] = []
+        out.reserve(me.length())
+        for i in me.length() - 1..0 by -1
+            out.add(me._peek(i))
+        return out
+    ## Pairs of position and item.
+    func indexed() -> [(int, T)] = [(i, me._peek(i)) for i in 0..<me.length()]
+    ## A sorted copy.
+    func sort() -> [T] = _merge_sort(me, (a: T, b: T) -> b < a)
+    func sort_down() -> [T] = _merge_sort(me, (a: T, b: T) -> a < b)
+    ## A copy sorted by a key: people.sort_by(p -> p.age)
+    func sort_by<K>(key: (T) -> K) -> [T]
+        let pairs = me.map(x -> (key(x), x))
+        return _merge_sort(pairs, (a: (K, T), b: (K, T)) -> b.0 < a.0).map(p -> p.1)
+    func sort_down_by<K>(key: (T) -> K) -> [T]
+        let pairs = me.map(x -> (key(x), x))
+        return _merge_sort(pairs, (a: (K, T), b: (K, T)) -> a.0 < b.0).map(p -> p.1)
+    ## A copy sorted with a comparison that returns less than 0, 0 or more than 0.
+    func sort_with(compare: (T, T) -> int) -> [T] = _merge_sort(me, (a: T, b: T) -> compare(a, b) > 0)
+    func min() -> T? = me._pick((a: T, b: T) -> a < b)
+    func max() -> T? = me._pick((a: T, b: T) -> b < a)
+    func _pick(better: (T, T) -> bool) -> T?
+        if me.is_empty()
+            return none
+        var best = me._peek(0)
+        for x in me
+            if better(x, best)
+                best = x
+        return best
+    ## The item with the smallest key, or none.
+    func min_by<K>(key: (T) -> K) -> T?
+        if me.is_empty()
+            return none
+        var best = me._peek(0)
+        var bk = key(best)
+        for x in me
+            let k = key(x)
+            if k < bk
+                best = x
+                bk = k
+        return best
+    func max_by<K>(key: (T) -> K) -> T?
+        if me.is_empty()
+            return none
+        var best = me._peek(0)
+        var bk = key(best)
+        for x in me
+            let k = key(x)
+            if bk < k
+                best = x
+                bk = k
+        return best
+    ## The items without repeats, in order.
+    func unique() -> [T]
+        let seen: {T} = {}
+        let out: [T] = []
+        for x in me
+            if not seen.contains(x)
+                seen.add(x)
+                out.add(x)
+        return out
+    func to_set() -> {T}
+        let out: {T} = {}
+        for x in me
+            out.add(x)
+        return out
+    ## Groups the items by a key.
+    func group_by<K>(key: (T) -> K) -> {K: [T]}
+        let out: {K: [T]} = {}
+        for x in me
+            let k = key(x)
+            if k not in out
+                out[k] = []
+            out[k].add(x)
+        return out
+    ## Splits into lists of at most n items.
+    func chunks(n: int) -> [[T]]
+        if n < 1
+            fail "chunks needs a size of at least 1"
+        let out: [[T]] = []
+        for i in 0..<me.length() by n
+            out.add(me._slice(i, i + n))
+        return out
+    ## Pairs up the items of two lists.
+    func zip<U>(other: [U]) -> [(T, U)]
+        let out: [(T, U)] = []
+        for i in 0..<min(me.length(), other.length())
+            out.add((me._peek(i), other._peek(i)))
+        return out
+    ## All items as one text.
+    func join(separator: text = "") -> text = _join([text(x) for x in me], separator)
+
+extern func _join(l: [text], sep: text) -> text = "mc_join"
+
+func _merge_sort<T>(xs: [T], after: (T, T) -> bool) -> [T]
+    let n = xs.length()
+    var a = xs.copy()
+    # short runs first, with insertion sort
+    for lo in 0..<n by 12
+        for i in lo + 1..<min(lo + 12, n)
+            let x = a._peek(i)
+            var j = i - 1
+            while j >= lo and after(a._peek(j), x)
+                a._poke(j + 1, a._peek(j))
+                j -= 1
+            a._poke(j + 1, x)
+    if n <= 12
+        return a
+    var b = xs.copy()
+    var width = 12
+    while width < n
+        for lo in 0..<n by 2 * width
+            let mid = min(lo + width, n)
+            let hi = min(lo + 2 * width, n)
+            var i = lo
+            var j = mid
+            for k in lo..<hi
+                if i < mid and (j >= hi or not after(a._peek(i), a._peek(j)))
+                    b._poke(k, a._peek(i))
+                    i += 1
+                else
+                    b._poke(k, a._peek(j))
+                    j += 1
+        let t = a
+        a = b
+        b = t
+        width *= 2
+    return a
+
+extend [int]
+    func sum() -> int
+        var t = 0
+        for x in me
+            t += x
+        return t
+    func average() -> float = if me.is_empty() then 0.0 else me.sum() / me.length()
+
+extend [float]
+    func sum() -> float
+        var t = 0.0
+        for x in me
+            t += x
+        return t
+    func average() -> float = if me.is_empty() then 0.0 else me.sum() / me.length()
+
+## Makes a list of n items: list_of(3, 0) is [0, 0, 0].
+func list_of<T>(n: int, item: T) -> [T]
+    let out: [T] = []
+    out.resize(n, item)
+    return out
+
+## Makes a list by calling f with 0, 1, 2 ... n-1.
+func make_list<T>(n: int, f: (int) -> T) -> [T] = [f(i) for i in 0..<n]
+
+func to_set<T>(xs: [T]) -> {T} = xs.to_set()
+
+## An empty set: let seen = new_set<int>()
+func new_set<T>() -> {T}
+    let s: {T} = {}
+    return s
+
+# ---------------------------------------------------------------- maps
+
+extend<K, V> {K: V}
+    extern func length() -> int = "@len"
+    func is_empty() -> bool = me.length() == 0
+    extern func contains(key: K) -> bool = "@has"
+    func has(key: K) -> bool = me.contains(key)
+    extern func _find(key: K) -> int = "@find"
+    extern func _val(i: int) -> V = "@val"
+    extern func set(key: K, value: V) = "@put"
+    ## The value of a key, or none.
+    func get(key: K) -> V?
+        let i = me._find(key)
+        return if i < 0 then none else me._val(i)
+    ## The value of a key, or a default.
+    func get_or(key: K, default: V) -> V
+        let i = me._find(key)
+        return if i < 0 then default else me._val(i)
+    ## The value of a key; a missing one is created and stored.
+    func get_or_add(key: K, make: () -> V) -> V
+        let i = me._find(key)
+        if i >= 0
+            return me._val(i)
+        let v = make()
+        me[key] = v
+        return v
+    ## Removes a key; tells whether it was there.
+    extern func remove(key: K) -> bool = "@del"
+    extern func clear() = "@clear"
+    extern func copy() -> {K: V} = "@copy"
+    func keys() -> [K] = [k for k, _ in me]
+    func values() -> [V] = [v for _, v in me]
+    ## Pairs of key and value.
+    func pairs() -> [(K, V)] = [(k, v) for k, v in me]
+    func to_list() -> [(K, V)] = me.pairs()
+    func add_all(other: {K: V})
+        for k, v in other
+            me[k] = v
+    func plus(other: {K: V}) -> {K: V}
+        let r = me.copy()
+        r.add_all(other)
+        return r
+    func map_values<U>(f: (V) -> U) -> {K: U} = {k: f(v) for k, v in me}
+    func filter(test: (K, V) -> bool) -> {K: V} = {k: v for k, v in me if test(k, v)}
+    func each(f: func(K, V))
+        for k, v in me
+            f(k, v)
+    ## A copy ordered by key.
+    func sort_keys() -> {K: V}
+        let r: {K: V} = {}
+        for k in me.keys().sort()
+            r[k] = me[k]
+        return r
+
+# ---------------------------------------------------------------- sets
+
+extend<T> {T}
+    extern func length() -> int = "@len"
+    func is_empty() -> bool = me.length() == 0
+    extern func contains(item: T) -> bool = "@has"
+    extern func _slot(item: T) -> ptr = "@slot"
+    func add(item: T)
+        me._slot(item)
+    extern func remove(item: T) -> bool = "@del"
+    extern func clear() = "@clear"
+    extern func copy() -> {T} = "@copy"
+    func to_list() -> [T] = [x for x in me]
+    func add_all(items: [T])
+        for x in items
+            me.add(x)
+    ## All items of both sets.
+    func union(other: {T}) -> {T}
+        let r = me.copy()
+        for x in other
+            r.add(x)
+        return r
+    ## The items found in both sets.
+    func intersect(other: {T}) -> {T}
+        let r: {T} = {}
+        for x in me
+            if other.contains(x)
+                r.add(x)
+        return r
+    ## The items that are not in the other set.
+    func minus(other: {T}) -> {T}
+        let r: {T} = {}
+        for x in me
+            if not other.contains(x)
+                r.add(x)
+        return r
+    func is_subset_of(other: {T}) -> bool
+        for x in me
+            if not other.contains(x)
+                return false
+        return true
+    func map<U>(f: (T) -> U) -> [U] = [f(x) for x in me]
+    func filter(test: (T) -> bool) -> {T}
+        let r: {T} = {}
+        for x in me
+            if test(x)
+                r.add(x)
+        return r
+
+# ---------------------------------------------------------------- optional values
+
+extend<T> T?
+    ## The value, or a default when it is none.
+    func get_or(default: T) -> T = me or default
+    ## Applies f when there is a value.
+    func map<U>(f: (T) -> U) -> U?
+        if me == none
+            return none
+        return f(me!)
+    func is_none() -> bool = me == none
+
+# ---------------------------------------------------------------- any
+
+extend any
+    extern func length() -> int = "mc_any_len"
+    ## The kind of value: "none", "bool", "int", "float", "text", "list" or "map".
+    extern func kind() -> text = "mc_any_kind"
+    extern func contains(item: any) -> bool = "mc_any_has"
+    func has(key: text) -> bool = me.contains(key)
+    extern func add(item: any) = "mc_any_add"
+    extern func remove(key: text) -> bool = "mc_any_del"
+    func is_none() -> bool = me == none
+    ## The items when this is a list, otherwise an empty list.
+    func items() -> [any] = if me is list then me else []
+    func keys() -> [text] = if me is map then me.keys() else []
+    func to_text() -> text = text(me)
+    func to_int() -> int = int(me)
+    func to_float() -> float = float(me)
+    ## The value of a key, or none.
+    func get(key: text) -> any = me[key]

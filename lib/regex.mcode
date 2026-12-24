@@ -1,0 +1,128 @@
+## Patterns in text (regular expressions): find, replace, split
+
+extern func _compile(p: text, icase: bool, multi: bool, dot: bool) -> ptr = "re_compile"
+extern func _exec(r: ptr, t: text, from: int) -> [int] = "re_exec"
+extern func _names(r: ptr) -> [text] = "re_names"
+extern func _sub(t: text, a: int, b: int) -> text = "tx_bytes_sub"
+extern func _chars(t: text, b: int) -> int = "tx_char_at_byte"
+
+## One place where a pattern fits.
+type Match
+    ## The matched text.
+    value: text
+    ## Its position in characters.
+    start: int
+    stop: int
+    ## The parts in parentheses; groups[0] is the whole match.
+    groups: [text]
+    names: {text: text}
+    _from: int
+    _to: int
+    ## The part of a numbered group: m.group(1).
+    func group(n: int) -> text = my.groups[n]
+    ## The part of a named group (?<name>...).
+    func named(name: text) -> text = my.names.get(name) or ""
+    func to_text() -> text = my.value
+
+type Regex
+    source: text
+    _code: ptr
+    func _at(t: text, from: int) -> Match?
+        let r = _exec(my._code, t, from)
+        if r.is_empty()
+            return none
+        let gs: [text] = []
+        let ns: {text: text} = {}
+        let names = _names(my._code)
+        for i in 0..<r.length() // 2
+            gs.add(if r[i * 2] < 0 or r[i * 2 + 1] < 0 then "" else _sub(t, r[i * 2], r[i * 2 + 1]))
+            if i < names.length() and not names[i].is_empty()
+                ns[names[i]] = gs[i]
+        return Match(gs[0], _chars(t, r[0]), _chars(t, r[1]), gs, ns, r[0], r[1])
+    ## Does the pattern fit somewhere in the text?
+    func test(t: text) -> bool = not _exec(my._code, t, 0).is_empty()
+    ## Does the pattern fit the whole text?
+    func fits(t: text) -> bool
+        let r = _exec(_compile("^(?:" + my.source + ")$", false, false, false), t, 0)
+        return not r.is_empty()
+    func find(t: text) -> Match? = me._at(t, 0)
+    func find_all(t: text) -> [Match]
+        let out: [Match] = []
+        var at = 0
+        while at <= t.byte_length()
+            let m = me._at(t, at)
+            if m == none
+                break
+            out.add(m)
+            at = if m._to > m._from then m._to else m._to + 1
+        return out
+    ## Replaces every match. $1 or $name in 'by' stands for a group, $0 for the match.
+    func replace(t: text, by: text) -> text
+        if "$" not in by
+            return me.replace_with(t, _ -> by)
+        return me.replace_with(t, m -> _expand(by, m))
+    ## Replaces every match with the result of a function.
+    func replace_with(t: text, f: (Match) -> text) -> text
+        let out: [text] = []
+        var at = 0
+        for m in me.find_all(t)
+            out.add(_sub(t, at, m._from))
+            out.add(f(m))
+            at = m._to
+        out.add(_sub(t, at, t.byte_length()))
+        return out.join("")
+    ## Splits a text wherever the pattern fits.
+    func split(t: text) -> [text]
+        let out: [text] = []
+        var at = 0
+        for m in me.find_all(t)
+            if m._to > m._from
+                out.add(_sub(t, at, m._from))
+                at = m._to
+        out.add(_sub(t, at, t.byte_length()))
+        return out
+
+func _expand(by: text, m: Match) -> text
+    var out = ""
+    let cs = by.chars()
+    var i = 0
+    while i < cs.length()
+        if cs[i] == "$" and i + 1 < cs.length()
+            if cs[i + 1] == "$"
+                out += "$"
+                i += 2
+                continue
+            var j = i + 1
+            if cs[j].is_digit()
+                while j < cs.length() and cs[j].is_digit()
+                    j += 1
+                let n = int(cs.slice(i + 1, j).join(""))
+                out += if n < m.groups.length() then m.groups[n] else ""
+                i = j
+                continue
+            while j < cs.length() and (cs[j].is_letter() or cs[j] == "_")
+                j += 1
+            if j > i + 1
+                out += m.named(cs.slice(i + 1, j).join(""))
+                i = j
+                continue
+        out += cs[i]
+        i += 1
+    return out
+
+## Prepares a pattern for repeated use.
+func compile(pattern: text, ignore_case: bool = false, multiline: bool = false, dot_all: bool = false) -> Regex
+    return Regex(pattern, _compile(pattern, ignore_case, multiline, dot_all))
+## Does the pattern occur in the text?
+func test(pattern: text, source: text) -> bool = compile(pattern).test(source)
+## Does the pattern fit the whole text?
+func fits(pattern: text, source: text) -> bool = compile(pattern).fits(source)
+## The first match, or none.
+func find(pattern: text, source: text) -> Match? = compile(pattern).find(source)
+func find_all(pattern: text, source: text) -> [Match] = compile(pattern).find_all(source)
+## The texts of all matches.
+func texts(pattern: text, source: text) -> [text] = [m.value for m in compile(pattern).find_all(source)]
+func replace(pattern: text, source: text, by: text) -> text = compile(pattern).replace(source, by)
+func split(pattern: text, source: text) -> [text] = compile(pattern).split(source)
+## Makes text safe to use inside a pattern.
+func escape(source: text) -> text = [if c in "\\^$.|?*+()[]\{\}" then "\\" + c else c for c in source].join("")

@@ -1,0 +1,160 @@
+## Pictures: open, draw, change and save PNG, JPG and BMP
+use files
+use color
+use persian
+use path
+
+extern func _decode(b: bytes) -> [any] = "im_decode"
+extern func _encode(p: bytes, w: int, h: int, kind: int, quality: int) -> bytes = "im_encode"
+extern func _clear(p: bytes, w: int, h: int, c: int, a: int) = "dr_clear"
+extern func _rect(p: bytes, w: int, h: int, x: float, y: float, rw: float, rh: float, c: int, a: int) = "dr_rect"
+extern func _round(p: bytes, w: int, h: int, x: float, y: float, rw: float, rh: float, r: float, border: float, c: int, a: int) = "dr_round"
+extern func _ellipse(p: bytes, w: int, h: int, x: float, y: float, rx: float, ry: float, c: int, a: int) = "dr_ellipse"
+extern func _ring(p: bytes, w: int, h: int, x: float, y: float, rx: float, ry: float, t: float, c: int, a: int) = "dr_ring"
+extern func _slice(p: bytes, w: int, h: int, x: float, y: float, r: float, from: float, to: float, c: int, a: int) = "dr_slice"
+extern func _line(p: bytes, w: int, h: int, x0: float, y0: float, x1: float, y1: float, t: float, c: int, a: int) = "dr_line"
+extern func _poly(p: bytes, w: int, h: int, pts: [float], c: int, a: int) = "dr_poly"
+extern func _image(p: bytes, w: int, h: int, s: bytes, sw: int, sh: int, x: float, y: float, dw: float, dh: float, deg: float, a: int, near: bool) = "dr_image"
+extern func _gradient(p: bytes, w: int, h: int, x: float, y: float, rw: float, rh: float, a: int, b: int, across: bool) = "dr_gradient"
+extern func _resize(s: bytes, sw: int, sh: int, w: int, h: int) -> bytes = "dr_resize"
+extern func _blur(p: bytes, w: int, h: int, r: int) = "dr_blur"
+extern func _filter(p: bytes, kind: int, k: float) = "dr_filter"
+extern func _crop(s: bytes, sw: int, sh: int, x: int, y: int, w: int, h: int) -> bytes = "dr_crop"
+extern func _turn(s: bytes, w: int, h: int, kind: int) -> bytes = "dr_turn"
+extern func _font(b: bytes) -> ptr = "ft_load"
+extern func _font_width(f: ptr, t: text, size: float) -> float = "ft_width"
+extern func _font_draw(f: ptr, p: bytes, w: int, h: int, x: float, y: float, t: text, size: float, c: int, a: int) = "ft_draw"
+
+let _known: {text: int} = {}
+## The number of a color given as "#ff8800", "orange" or a number.
+func color_number(value: text) -> int
+    if value not in _known
+        _known[value] = color.parse(value).number()
+    return _known[value]
+
+## A font for drawing text.
+type Font
+    _f: ptr
+    ## The width of a text in pixels.
+    func width(value: text, size: float) -> float = _font_width(my._f, persian.visual(value), size)
+func load_font(file: text) -> Font = Font(_font(files.read_bytes(file)))
+let _loaded: [Font] = []
+## The usual font of the computer.
+func default_font() -> Font
+    if _loaded.is_empty()
+        for f in ["C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "C:\\Windows\\Fonts\\arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+            if files.is_file(f)
+                _loaded.add(load_font(f))
+                return _loaded[0]
+        fail error("no font was found; load one with image.load_font(file)", kind: "font")
+    return _loaded[0]
+
+## A picture. (0, 0) is the top left corner. Colors look like "#ff8800" or "orange"; opacity goes from 0 to 1.
+type Image
+    width: int
+    height: int
+    ## Four bytes for every pixel: red, green, blue, opacity.
+    pixels: bytes
+    ## Fills everything with one color.
+    func clear(color: text = "white", opacity: float = 1.0) -> Image
+        _clear(my.pixels, my.width, my.height, color_number(color), _a(opacity))
+        return me
+    ## The color of a pixel as "#rrggbb".
+    func get(x: int, y: int) -> text
+        me._check(x, y)
+        let i = (y * my.width + x) * 4
+        return "#{my.pixels[i]:02x}{my.pixels[i + 1]:02x}{my.pixels[i + 2]:02x}"
+    func set(x: int, y: int, color: text)
+        me._check(x, y)
+        let c = color_number(color)
+        let i = (y * my.width + x) * 4
+        my.pixels[i] = c >> 16
+        my.pixels[i + 1] = c >> 8 & 255
+        my.pixels[i + 2] = c & 255
+        my.pixels[i + 3] = 255
+    func _check(x: int, y: int)
+        if x < 0 or y < 0 or x >= my.width or y >= my.height
+            fail error("({x}, {y}) is outside of the picture", kind: "index")
+    func rect(x: float, y: float, width: float, height: float, color: text, opacity: float = 1.0) = _rect(my.pixels, my.width, my.height, x, y, width, height, color_number(color), _a(opacity))
+    ## A rectangle with round corners; with a border only the outline is drawn.
+    func round_rect(x: float, y: float, width: float, height: float, radius: float, color: text, opacity: float = 1.0, border: float = 0.0) = _round(my.pixels, my.width, my.height, x, y, width, height, radius, border, color_number(color), _a(opacity))
+    ## The outline of a rectangle.
+    func frame(x: float, y: float, width: float, height: float, color: text, thickness: float = 1.0, opacity: float = 1.0) = _round(my.pixels, my.width, my.height, x, y, width, height, 0, thickness, color_number(color), _a(opacity))
+    func circle(x: float, y: float, radius: float, color: text, opacity: float = 1.0) = _ellipse(my.pixels, my.width, my.height, x, y, radius, radius, color_number(color), _a(opacity))
+    func ellipse(x: float, y: float, radius_x: float, radius_y: float, color: text, opacity: float = 1.0) = _ellipse(my.pixels, my.width, my.height, x, y, radius_x, radius_y, color_number(color), _a(opacity))
+    ## The outline of a circle.
+    func ring(x: float, y: float, radius: float, color: text, thickness: float = 2.0, opacity: float = 1.0) = _ring(my.pixels, my.width, my.height, x, y, radius, radius, thickness, color_number(color), _a(opacity))
+    ## A piece of a pie; angles in degrees, 0 is on the right.
+    func slice(x: float, y: float, radius: float, from: float, to: float, color: text, opacity: float = 1.0) = _slice(my.pixels, my.width, my.height, x, y, radius, from, to, color_number(color), _a(opacity))
+    func line(x0: float, y0: float, x1: float, y1: float, color: text, thickness: float = 1.0, opacity: float = 1.0) = _line(my.pixels, my.width, my.height, x0, y0, x1, y1, thickness, color_number(color), _a(opacity))
+    ## A filled shape through points: [(x, y), ...]
+    func polygon(points: [(float, float)], color: text, opacity: float = 1.0)
+        let ps: [float] = []
+        for p in points
+            ps.add(p.0)
+            ps.add(p.1)
+        _poly(my.pixels, my.width, my.height, ps, color_number(color), _a(opacity))
+    ## A smooth change from one color to another.
+    func gradient(x: float, y: float, width: float, height: float, from: text, to: text, across: bool = false) = _gradient(my.pixels, my.width, my.height, x, y, width, height, color_number(from), color_number(to), across)
+    ## Writes text; align is "left", "center" or "right". Persian and Arabic work too.
+    func text(value: text, x: float, y: float, size: float = 18.0, color: text = "black", align: text = "left", font: Font? = none, opacity: float = 1.0)
+        let f = font or default_font()
+        var top = y
+        for l in value.split("\n")
+            let v = persian.visual(l)
+            let w = if align == "left" then 0.0 else _font_width(f._f, v, size)
+            _font_draw(f._f, my.pixels, my.width, my.height, x - (if align == "center" then w / 2 else w), top, v, size, color_number(color), _a(opacity))
+            top += size * 1.2
+    ## Draws another picture, if wanted scaled and turned (in degrees).
+    func draw(other: Image, x: float, y: float, width: float = 0.0, height: float = 0.0, angle: float = 0.0, opacity: float = 1.0, sharp: bool = false)
+        _image(my.pixels, my.width, my.height, other.pixels, other.width, other.height, x, y, if width == 0 then float(other.width) else width, if height == 0 then float(other.height) else height, angle, _a(opacity), sharp)
+    func copy() -> Image = Image(my.width, my.height, my.pixels.slice(0))
+    ## A copy in another size; one of the numbers may be 0 to keep the shape.
+    func resize(width: int, height: int = 0) -> Image
+        let w = if width == 0 then max(1, round(my.width * height / my.height)) else width
+        let h = if height == 0 then max(1, round(my.height * width / my.width)) else height
+        return Image(w, h, _resize(my.pixels, my.width, my.height, w, h))
+    func crop(x: int, y: int, width: int, height: int) -> Image = Image(width, height, _crop(my.pixels, my.width, my.height, x, y, width, height))
+    func mirror() -> Image = Image(my.width, my.height, _turn(my.pixels, my.width, my.height, 0))
+    func flip() -> Image = Image(my.width, my.height, _turn(my.pixels, my.width, my.height, 1))
+    ## Turned to the right by a quarter.
+    func turn_right() -> Image = Image(my.height, my.width, _turn(my.pixels, my.width, my.height, 2))
+    func blur(radius: int = 3) -> Image
+        let r = me.copy()
+        _blur(r.pixels, r.width, r.height, radius)
+        return r
+    func _with(kind: int, k: float) -> Image
+        let r = me.copy()
+        _filter(r.pixels, kind, k)
+        return r
+    func gray() -> Image = me._with(0, 0)
+    func invert() -> Image = me._with(1, 0)
+    ## From -1 (black) to 1 (white).
+    func brightness(amount: float) -> Image = me._with(2, amount)
+    ## 1 changes nothing, 2 is much stronger.
+    func contrast(amount: float) -> Image = me._with(3, amount)
+    func fade(opacity: float) -> Image = me._with(4, opacity)
+    func sepia() -> Image = me._with(5, 0)
+    func to_png() -> bytes = _encode(my.pixels, my.width, my.height, 0, 0)
+    func to_jpg(quality: int = 90) -> bytes = _encode(my.pixels, my.width, my.height, 1, quality)
+    ## Saves as .png, .jpg or .bmp.
+    func save(file: text, quality: int = 90)
+        let e = path.extension(file).lower()
+        if e not in [".png", ".jpg", ".jpeg", ".bmp"]
+            fail error("pictures can be saved as .png, .jpg or .bmp", kind: "image")
+        files.write_bytes(file, _encode(my.pixels, my.width, my.height, if e == ".png" then 0 else if e == ".bmp" then 2 else 1, quality))
+    func to_text() -> text = "Image({my.width} x {my.height})"
+func _a(opacity: float) -> int = clamp(round(opacity * 255), 0, 255)
+
+## A new picture in one color; "" makes it transparent.
+func new(width: int, height: int, color: text = "white") -> Image
+    if width < 1 or height < 1 or width * height > 500000000
+        fail error("{width} x {height} is not a possible size", kind: "image")
+    let i = Image(width, height, zero_bytes(width * height * 4))
+    return if color.is_empty() then i else i.clear(color)
+## Opens a PNG, JPG, BMP or GIF file.
+func open(file: text) -> Image = decode(files.read_bytes(file))
+func decode(data: bytes) -> Image
+    let r = _decode(data)
+    let p: bytes = r[2]
+    return Image(int(r[0]), int(r[1]), p)

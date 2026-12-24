@@ -1,0 +1,483 @@
+# Tests of the language itself.
+
+type Point(x: float, y: float)
+    func plus(o: Point) -> Point = Point(my.x + o.x, my.y + o.y)
+    func times(k: float) -> Point = Point(my.x * k, my.y * k)
+    func length() -> float = (my.x ** 2 + my.y ** 2) ** 0.5
+
+type Person
+    name: text
+    age: int = 18
+    tags: [text] = []
+    boss: Person? = none
+    _secret = 42
+
+    func greet(word: text = "Hi") -> text
+        return "{word}, I'm {my.name}"
+
+    func birthday()
+        my.age += 1
+
+    static func anonymous() -> Person
+        return Person("nobody")
+
+type Counter
+    n = 0
+    func init()
+        my.n = 100
+    func next() -> int?
+        my.n += 1
+        if my.n > 103
+            return none
+        return my.n
+
+type Stack<T>
+    items: [T] = []
+    func push(x: T)
+        my.items.add(x)
+    func pop() -> T?
+        if my.items.is_empty
+            return none
+        return my.items.pop()
+    func size() -> int = my.items.length
+
+choice Shape
+    Circle(radius: float)
+    Rect(w: float, h: float)
+    Empty
+
+    func area() -> float
+        return match me
+            Circle(r) -> 3.0 * r * r
+            Rect(w, h) -> w * h
+            Empty -> 0
+
+choice Color = Red, Green, Blue
+
+choice Tree
+    Leaf
+    Node(left: Tree, value: int, right: Tree)
+
+func insert(t: Tree, v: int) -> Tree
+    match t
+        Leaf -> return Node(Leaf, v, Leaf)
+        Node(l, x, r)
+            if v < x
+                return Node(insert(l, v), x, r)
+            return Node(l, x, insert(r, v))
+
+func total(t: Tree) -> int
+    return match t
+        Leaf -> 0
+        Node(l, x, r) -> total(l) + x + total(r)
+
+interface Animal
+    func speak() -> text
+    func legs() -> int
+
+type Dog is Animal
+    name: text
+    func speak() -> text = "{my.name}: woof"
+    func legs() -> int = 4
+
+type Bird
+    func speak() -> text = "tweet"
+    func legs() -> int = 2
+
+func add(a, b)
+    return a + b
+
+func fact(n: int) -> int
+    if n <= 1
+        return 1
+    return n * fact(n - 1)
+
+func fib(n)
+    if n < 2
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+func risky(n: int) -> int
+    if n == 0
+        fail "zero is not allowed"
+    if n < 0
+        fail error("negative", kind: "range")
+    return 10 // n
+
+counter = 0
+func bump() -> int
+    counter += 1
+    return counter
+
+func apply(f: (int) -> int, x: int) -> int = f(x)
+func double(x: int) -> int = x * 2
+
+let LIMIT = 10
+order: [text] = []
+func note(s: text, v: int) -> int
+    order.add(s)
+    return v
+
+test "numbers"
+    assert 7 / 2 == 3.5
+    assert 7 // 2 == 3
+    assert -7 // 2 == -4
+    assert -7 % 3 == 2
+    assert 7 % -3 == -2
+    assert 2 ** 10 == 1024
+    assert 2.0 ** 0.5 > 1.41
+    assert 1_000_000 == 1000000
+    assert 0xff == 255 and 0b101 == 5
+    assert (5 & 3) == 1 and (5 | 3) == 7 and (5 ^ 3) == 6 and 1 << 4 == 16
+    assert round(2.5) == 3 and floor(-1.5) == -2 and ceil(1.2) == 2
+    assert int("42") == 42 and float("2.5") == 2.5
+    assert int("۱۲۳") == 123
+    assert "abc".to_int == none and "12".to_int == 12
+    assert min(3, 2) == 2 and max(1, 2.5) == 2.5
+    assert 1 < 2 < 3 and not (1 < 2 > 3)
+    assert abs(-3) == 3 and clamp(15, 0, 10) == 10
+    assert (255).to_base(16) == "ff"
+    x = 0
+    x += 1.5
+    assert x == 1.5
+
+test "text"
+    s = "Hello"
+    assert s.length == 5 and s.upper == "HELLO" and s.lower() == "hello"
+    assert s[0] == "H" and s[-1] == "o" and s[1:3] == "el" and s[2:] == "llo"
+    assert s.reverse == "olleH" and "ab" * 3 == "ababab"
+    t = "سلام دنیا"
+    assert t.length == 9 and t[0] == "س" and t.slice(5) == "دنیا"
+    assert t.reverse.reverse == t and t.find("دنیا") == 5
+    assert "a,b,c".split(",") == ["a", "b", "c"]
+    assert " x ".trim == "x" and "  hi there ".words == ["hi", "there"]
+    assert "a-b-c".replace("-", "+") == "a+b+c"
+    assert "{1 + 1} {s} {{x}}" == "2 Hello \{x}"
+    assert '{raw}' == "\{raw}"
+    assert "{3.14159:.2} {42:5}| {42:<5}| {1234567:,} {255:x} {0.5:%} {7:03}" == "3.14    42| 42   | 1,234,567 ff 50% 007"
+    assert "css { color: red } {\"a\"}" == "css \{ color: red \} \{\"a\"\}"
+    assert "abc" < "abd" and "a" + 1 == "a1"
+    assert "x=5".before("=") == "x" and "x=5".after("=") == "5"
+    assert "ell" in s and "z" not in s
+    assert "i am".title == "I Am" and "7".pad_left(3, "0") == "007"
+    assert "a\nb".lines.length == 2
+    m = """
+        one
+          two
+        """
+    assert m == "one\n  two"
+    var big = ""
+    for i in 1..1000
+        big += "ab"
+    assert big.length == 2000
+    assert char(65) == "A" and "A".code == 65
+    n = 0
+    for c in "aسb"
+        n += 1
+    assert n == 3
+
+test "lists"
+    xs = [3, 1, 2]
+    assert xs.sort == [1, 2, 3] and xs == [3, 1, 2]
+    assert xs.sort_down == [3, 2, 1]
+    xs.add(9)
+    assert xs.length == 4 and xs[-1] == 9 and xs.last == 9
+    assert xs.pop() == 9
+    assert xs.map(x -> x * 10) == [30, 10, 20]
+    assert xs.filter(x -> x > 1).length == 2
+    assert xs.reduce(0, (a, x) -> a + x) == 6
+    assert xs.sum == 6 and xs.max == 3 and xs.min == 1 and [1, 2].average == 1.5
+    assert [x * x for x in 1..4 if x % 2 == 0] == [4, 16]
+    assert [(a, b) for a in 1..2 for b in 1..2].length == 4
+    assert xs.contains(3) and 7 not in xs and xs.find(2) == 2 and xs.find(8) == none
+    ys = xs.copy()
+    ys[0] = 100
+    assert xs[0] == 3
+    assert xs + [1] == [3, 1, 2, 1] and [0] * 3 == [0, 0, 0]
+    assert ["b", "a"].sort.join("-") == "a-b"
+    ps = [Person("Z", 30), Person("A", 20)]
+    assert ps.sort_by(p -> p.age)[0].name == "A"
+    assert ps.map(p -> p.name) == ["Z", "A"]
+    g = [1, 2, 3, 4].group_by(x -> x % 2)
+    assert g[0] == [2, 4] and g[1] == [1, 3]
+    assert [1, 1, 2].unique == [1, 2] and [1, 2, 3, 4, 5].chunks(2) == [[1, 2], [3, 4], [5]]
+    e = []
+    e.add("x")
+    assert e[0].upper == "X"
+    grid = [[0] * 3 for _ in 1..2]
+    grid[1][2] = 5
+    assert grid == [[0, 0, 0], [0, 0, 5]]
+    xs.insert(0, 7)
+    assert xs == [7, 3, 1, 2] and xs.remove_at(1) == 3 and xs.remove(2)
+    xs.remove_if(x -> x == 7)
+    assert xs == [1]
+    big = [(i * 7919) % 1000 for i in 1..5000]
+    s = big.sort
+    ok = true
+    for i in 1..<s.length
+        if s[i - 1] > s[i]
+            ok = false
+    assert ok and s.length == 5000
+    assert (1..3).map(x -> x) == [1, 2, 3]
+    assert ["a", "b"].zip([1, 2]) == [("a", 1), ("b", 2)]
+
+test "maps and sets"
+    m = {"a": 1, "b": 2}
+    m["c"] = 3
+    m["a"] += 10
+    assert m["a"] == 11 and m.length == 3 and "b" in m and m.get("zz") == none
+    assert m.get_or("zz", 5) == 5 and (m.get("a") or 0) == 11
+    assert m.keys == ["a", "b", "c"]
+    assert m.remove("b") and m.keys == ["a", "c"]
+    n = 0
+    for k, v in m
+        n += v
+    assert n == 14
+    sq = {x: x * x for x in 1..100}
+    assert sq[50] == 2500 and sq.length == 100
+    for i in 1..90
+        sq.remove(i)
+    assert sq.length == 10 and sq[95] == 9025 and 3 not in sq
+    s = {1, 2, 2, 3}
+    assert s.length == 3 and 2 in s
+    assert (s & {2, 3, 4}).length == 2 and (s | {9}).length == 4 and (s - {1}).length == 2
+    d: {text: [int]} = {}
+    d["x"] = []
+    d["x"].add(1)
+    assert d["x"] == [1]
+    pt = {(1, 2): "p"}
+    assert pt[(1, 2)] == "p"
+    c = {}
+    c["k"] = 5
+    assert c["k"] == 5
+
+test "types"
+    p = Person("Ali")
+    p.birthday()
+    assert p.age == 19 and p.greet == "Hi, I'm Ali" and p.greet("Yo") == "Yo, I'm Ali"
+    q = Person(name: "Sara", age: 5, tags: ["x"], boss: p)
+    assert q.boss != none and q.boss!.name == "Ali"
+    if q.boss != none
+        q.boss.age = 50
+    assert p.age == 50
+    assert Person.anonymous().name == "nobody"
+    assert Point(1, 2) + Point(3, 4) == Point(4, 6)
+    assert (Point(3, 4) * 2.0).length == 10
+    assert "{Point(1, 2)}" == "Point(x: 1.0, y: 2.0)"
+    st = Stack<int>()
+    st.push(5)
+    st.push(6)
+    assert st.pop() == 6 and st.size == 1
+    s2: Stack<text> = Stack()
+    s2.push("a")
+    assert s2.items == ["a"]
+    total = 0
+    for v in Counter()
+        total += v
+    assert total == 306
+
+test "choices"
+    shapes = [Circle(1), Rect(2, 3), Empty]
+    assert shapes.map(s -> s.area) == [3.0, 6.0, 0.0]
+    assert shapes[2] is Empty and not (shapes[0] is Empty)
+    assert "{shapes[1]}" == "Rect(2.0, 3.0)"
+    assert Color.all.length == 3 and Red != Blue and "{Green}" == "Green"
+    t = Leaf
+    for v in [5, 2, 8, 1]
+        t = insert(t, v)
+    assert total(t) == 16
+    k = match 15
+        0 -> "zero"
+        1..9 -> "small"
+        n if n % 2 == 0 -> "even"
+        10, 15, 20 -> "round"
+        else -> "other"
+    assert k == "round"
+    w = match "go"
+        "stop" -> 0
+        "go", "run" -> 1
+        else -> 2
+    assert w == 1
+
+test "interfaces"
+    zoo: [Animal] = [Dog("Rex"), Bird()]
+    assert zoo.map(a -> a.speak) == ["Rex: woof", "tweet"]
+    legs = 0
+    for a in zoo
+        legs += a.legs
+        if a is Dog
+            assert a.name == "Rex"
+    assert legs == 6
+
+test "optional values"
+    a: int? = none
+    assert a == none and (a or 7) == 7
+    a = 5
+    assert a == 5 and a + 1 == 6
+    p: Person? = none
+    assert p?.name == none
+    p = Person("X")
+    assert p?.name == "X" and p.name == "X"
+    func half(n: int) -> int?
+        if n % 2 != 0
+            return none
+        return n // 2
+    assert half(4) == 2 and half(3) == none
+    h = half(10)
+    if h == none
+        fail "wrong"
+    assert h * 2 == 10
+    if h != none and h > 3
+        assert true
+    else
+        assert false
+    r = match half(8)
+        none -> -1
+        n -> n
+    assert r == 4
+
+test "errors"
+    var log = ""
+    try
+        risky(0)
+        log += "never"
+    catch e
+        log += e.message
+    finally
+        log += "!"
+    assert log == "zero is not allowed!"
+    try
+        risky(-1)
+    catch e
+        assert e.kind == "range"
+    func f(n: int) -> text
+        for i in 1..3
+            try
+                if i == n
+                    return "found {i}"
+                if i == 2
+                    continue
+                risky(0)
+            catch
+                log += "c"
+            finally
+                log += "f"
+        return "done"
+    log = ""
+    assert f(9) == "done" and log == "cffcf"
+    log = ""
+    assert f(1) == "found 1" and log == "f"
+    ok = false
+    try
+        x = [1, 2][5]
+        say x
+    catch e
+        ok = e.kind == "index"
+    assert ok
+    ok = false
+    try
+        try
+            fail "inner"
+        finally
+            ok = true
+    catch e
+        assert e.message == "inner"
+    assert ok
+    n = 0
+    for i in 1..100000
+        try
+            n += 1
+            if i % 2 == 0
+                fail "x"
+        catch
+            n += 1
+    assert n == 150000
+
+test "functions"
+    assert add(1, 2) == 3 and add("a", "b") == "ab" and add(1.5, 1) == 2.5
+    assert fact(10) == 3628800 and fib(15) == 610
+    assert apply(double, 4) == 8 and apply(x -> x + 1, 4) == 5
+    assert [1, 2].map(double) == [2, 4]
+    fs = [(x: int) -> x + k for k in 1..3]
+    assert fs[0](10) == 11 and fs[2](10) == 13
+    n = 0
+    inc = () -> bump()
+    inc()
+    inc()
+    assert counter == 2
+    [1, 2, 3].each(x -> n = n + x)
+    n = 0
+    [1, 2, 3].each() do x
+        n += x
+    assert n == 6
+    func local_fact(k: int) -> int
+        return if k <= 1 then 1 else k * local_fact(k - 1)
+    assert local_fact(5) == 120
+    a, b = 1, 2
+    a, b = b, a
+    assert a == 2 and b == 1
+    r = 5 |> double |> add(1)
+    assert r == 11
+    order.clear()
+    v = note("a", 1) - note("b", 2) * note("c", 3)
+    assert v == -5 and order == ["a", "b", "c"]
+
+test "any"
+    d: any = {"name": "Ali", "age": 30, "tags": ["a", "b"], "in": {"x": 1.5}}
+    assert d.name == "Ali" and d["age"] == 30 and d.tags[1] == "b" and d.in.x == 1.5
+    assert d.missing == none and d.age * 2 == 60 and d.age > 18
+    let age: int = d.age
+    assert age == 30
+    d.age = 31
+    assert int(d["age"]) == 31
+    p = Person.from({"name": "Zed", "tags": ["q"]})
+    assert p.name == "Zed" and p.age == 18 and p.tags == ["q"]
+    back: any = p
+    assert back.name == "Zed" and back.age == 18
+    mix = [1, "two", 3.0, none]
+    assert mix[1] == "two" and mix.length == 4
+    func kind(m: any) -> text
+        return match m
+            int(i) -> "i{i}"
+            text(t) -> "t{t}"
+            none -> "none"
+            else -> "other"
+    kinds = mix.map(kind)
+    assert kinds == ["i1", "ttwo", "other", "none"]
+    s: Shape = Rect(1, 2)
+    sa: any = s
+    assert Shape.from(sa) == s
+    assert (d.zip or "none") == "none"
+
+test "loops"
+    s = 0
+    for i in 10..1 by -3
+        s += i
+    assert s == 22
+    n = 0
+    repeat 5
+        n += 1
+    repeat 3 times
+        n += 1
+    assert n == 8
+    while true
+        n -= 1
+        if n < 3
+            break
+        if n % 2 == 0
+            continue
+    assert n == 2
+    p = []
+    for i, c in "abc"
+        p.add("{i}{c}")
+    assert p.join == "0a1b2c"
+    for a, b in [(1, 2), (3, 4)]
+        n += a * b
+    assert n == 16
+    n = 0
+    for i in range(5)
+        n += i
+    assert n == 10
+    if n == 10 then n = 1 else n = 2
+    assert n == 1
+    assert n in 1..5 and 7 not in 1..5

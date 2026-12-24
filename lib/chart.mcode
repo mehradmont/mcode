@@ -1,0 +1,164 @@
+## Charts as SVG pictures: lines, bars, pies, points
+use files
+
+extern func _esc(value: text) -> text = "html_escape"
+extern func _sin(x: float) -> float = "sin"
+extern func _cos(x: float) -> float = "cos"
+extern func _log10(x: float) -> float = "log10"
+
+let colors = ["#5b4bdb", "#ef6c57", "#17a398", "#f2b134", "#3d8bfd", "#c44bb8", "#6ba84f", "#8d6e63"]
+
+type Series
+    name: text
+    values: [float]
+    kind: text
+    xs: [float] = []
+type Chart
+    title: text
+    labels: [text] = []
+    _series: [Series] = []
+    width = 760
+    height = 420
+    dark = false
+    ## Adds a line: chart.new("Sales", months).line("2024", [3, 5, 4])
+    func line(name: text, values: [float]) -> Chart = me._add(Series(name, values, "line"))
+    func area(name: text, values: [float]) -> Chart = me._add(Series(name, values, "area"))
+    func bars(name: text, values: [float]) -> Chart = me._add(Series(name, values, "bar"))
+    func points(name: text, xs: [float], ys: [float]) -> Chart = me._add(Series(name, ys, "point", xs))
+    func _add(s: Series) -> Chart
+        my._series.add(s)
+        return me
+    func size(width: int, height: int) -> Chart
+        my.width = width
+        my.height = height
+        return me
+    func dark_mode() -> Chart
+        my.dark = true
+        return me
+    ## The chart as SVG code, ready for a web page.
+    func to_svg() -> text
+        let ink = if my.dark then "#e8e8f0" else "#2b2b3a"
+        let soft = if my.dark then "#3a3a4c" else "#e4e4ee"
+        let back = if my.dark then "#1b1b26" else "#ffffff"
+        var o = _head(my.width, my.height, back, my.title, ink)
+        let scatter = my._series.any(s -> s.kind == "point")
+        let all: [float] = []
+        for s in my._series
+            all.add_all(s.values)
+        var lo = min(all.min() or 0.0, if scatter then (all.min() or 0.0) else 0.0)
+        var hi = max(all.max() or 1.0, if scatter then (all.max() or 1.0) else 0.0)
+        let step = nice_step(hi - lo)
+        lo = floor(lo / step) * step
+        hi = ceil(hi / step) * step
+        if hi == lo
+            hi = lo + step
+        let many = my._series.length() > 1
+        let left = 24.0 + 7.2 * max(_num(lo).length(), _num(hi).length())
+        let top = 52.0 + (if many then 22 else 0)
+        let w = my.width - left - 24
+        let h = my.height - top - 38
+        func y(v: float) -> float = top + h * (1 - (v - lo) / (hi - lo))
+        var v = lo
+        while v <= hi + step / 2
+            o += "<line x1=\"{left:.1}\" y1=\"{y(v):.1}\" x2=\"{left + w:.1}\" y2=\"{y(v):.1}\" stroke=\"{soft}\"/><text x=\"{left - 8:.1}\" y=\"{y(v) + 4:.1}\" text-anchor=\"end\" font-size=\"12\" fill=\"{ink}\" opacity=\".7\">{_num(v)}</text>"
+            v += step
+        let n = my._series.map(s -> s.values.length()).max() or 0
+        var x0 = 0.0
+        var x1 = 1.0
+        if scatter
+            let xs: [float] = []
+            for s in my._series
+                xs.add_all(s.xs)
+            let xstep = nice_step((xs.max() or 1.0) - (xs.min() or 0.0))
+            x0 = floor((xs.min() or 0.0) / xstep) * xstep
+            x1 = max(ceil((xs.max() or 1.0) / xstep) * xstep, x0 + xstep)
+            v = x0
+            while v <= x1 + xstep / 2
+                o += "<text x=\"{left + w * (v - x0) / (x1 - x0):.1}\" y=\"{top + h + 22:.1}\" text-anchor=\"middle\" font-size=\"12\" fill=\"{ink}\" opacity=\".7\">{_num(v)}</text>"
+                v += xstep
+        let slot = w / max(n, 1)
+        if not scatter
+            let skip = max(ceil(my.labels.map(l -> l.length()).max() or 0) * 7.5 / slot, 1)
+            for i in 0..<min(n, my.labels.length())
+                if i % ceil(skip) == 0
+                    o += "<text x=\"{left + slot * (i + 0.5):.1}\" y=\"{top + h + 22:.1}\" text-anchor=\"middle\" font-size=\"12\" fill=\"{ink}\" opacity=\".8\">{_esc(my.labels[i])}</text>"
+        let nbars = my._series.count(s -> s.kind == "bar")
+        var bar = 0
+        for k, s in my._series
+            let c = colors[k % colors.length()]
+            match s.kind
+                "bar"
+                    let bw = min(slot * 0.72 / nbars, 64.0)
+                    for i, q in s.values
+                        let x = left + slot * (i + 0.5) + bw * (bar - nbars / 2)
+                        let a = min(y(q), y(0))
+                        o += "<rect x=\"{x + 1:.1}\" y=\"{a:.1}\" width=\"{max(bw - 2, 1.0):.1}\" height=\"{max(abs(y(q) - y(0)), 0.5):.1}\" rx=\"3\" fill=\"{c}\"><title>{_esc(s.name)} {_num(q)}</title></rect>"
+                    bar += 1
+                "point"
+                    for i, q in s.values
+                        o += "<circle cx=\"{left + w * (s.xs[i] - x0) / (x1 - x0):.1}\" cy=\"{y(q):.1}\" r=\"4.5\" fill=\"{c}\" fill-opacity=\".75\"><title>{_num(s.xs[i])}, {_num(q)}</title></circle>"
+                else
+                    let ps = [("{left + slot * (i + 0.5):.1}", "{y(q):.1}") for i, q in s.values]
+                    if s.kind == "area" and not ps.is_empty()
+                        o += "<path d=\"M{ps[0].0},{y(max(lo, 0.0)):.1} " + ps.map(p -> "L{p.0},{p.1}").join(" ") + " L{ps[-1].0},{y(max(lo, 0.0)):.1}Z\" fill=\"{c}\" opacity=\".18\"/>"
+                    o += "<polyline points=\"" + ps.map(p -> p.0 + "," + p.1).join(" ") + "\" fill=\"none\" stroke=\"{c}\" stroke-width=\"2.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>"
+                    if ps.length() <= 40
+                        for i, p in ps.indexed()
+                            o += "<circle cx=\"{p.0}\" cy=\"{p.1}\" r=\"3.5\" fill=\"{c}\"><title>{_esc(s.name)} {_num(s.values[i])}</title></circle>"
+        if many
+            var x = left
+            for k, s in my._series
+                o += "<rect x=\"{x:.1}\" y=\"46\" width=\"12\" height=\"12\" rx=\"3\" fill=\"{colors[k % colors.length()]}\"/><text x=\"{x + 18:.1}\" y=\"56\" font-size=\"13\" fill=\"{ink}\">{_esc(s.name)}</text>"
+                x += 40 + s.name.length() * 7.5
+        return o + "</svg>"
+    ## Saves the chart as an .svg file that every browser can open.
+    func save(file: text) = files.write(file, me.to_svg())
+
+func _head(w: int, h: int, back: text, title: text, ink: text) -> text = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" font-family=\"Segoe UI, Vazirmatn, Tahoma, sans-serif\"><rect width=\"100%\" height=\"100%\" rx=\"12\" fill=\"{back}\"/><text x=\"24\" y=\"30\" font-size=\"18\" font-weight=\"600\" fill=\"{ink}\">{_esc(title)}</text>"
+func _num(v: float) -> text
+    let a = abs(v)
+    if a >= 1000000000
+        return "{round_to(v / 1000000000, 2)}B".replace(".0B", "B")
+    if a >= 1000000
+        return "{round_to(v / 1000000, 2)}M".replace(".0M", "M")
+    if a >= 10000
+        return "{round_to(v / 1000, 1)}K".replace(".0K", "K")
+    let t = text(round_to(v, 4))
+    return if t.ends_with(".0") then t.slice(0, -2) else t
+## A round step for about five lines.
+func nice_step(range: float) -> float
+    if range <= 0
+        return 1.0
+    let r = range / 5
+    let p = 10.0 ** floor(_log10(r))
+    let f = r / p
+    return p * (if f <= 1 then 1.0 else if f <= 2 then 2.0 else if f <= 2.5 then 2.5 else if f <= 5 then 5.0 else 10.0)
+
+## Starts a chart with a title and labels for the bottom line.
+func new(title: text, labels: [text] = []) -> Chart = Chart(title, labels)
+## A pie chart as SVG code: chart.pie("Fruit", ["Apple", "Pear"], [3, 2])
+func pie(title: text, labels: [text], values: [float], hole: float = 0.55, dark: bool = false) -> text
+    let ink = if dark then "#e8e8f0" else "#2b2b3a"
+    let back = if dark then "#1b1b26" else "#ffffff"
+    var o = _head(620, 360, back, title, ink)
+    let total = values.sum()
+    var at = -1.5707963
+    for i, v in values
+        if v <= 0
+            continue
+        let share = v / total
+        let to = at + 6.2831853 * min(share, 0.99999)
+        let r = 130.0
+        let q = r * hole
+        let big = if share > 0.5 then 1 else 0
+        let c = colors[i % colors.length()]
+        o += "<path d=\"M{180 + r * _cos(at):.2},{200 + r * _sin(at):.2} A{r},{r} 0 {big} 1 {180 + r * _cos(to):.2},{200 + r * _sin(to):.2} L{180 + q * _cos(to):.2},{200 + q * _sin(to):.2} A{q},{q} 0 {big} 0 {180 + q * _cos(at):.2},{200 + q * _sin(at):.2}Z\" fill=\"{c}\" stroke=\"{back}\" stroke-width=\"2\"><title>{_esc(labels[i])}: {_num(v)}</title></path>"
+        let y = 200 - values.length() * 13 + i * 26
+        o += "<rect x=\"360\" y=\"{y}\" width=\"13\" height=\"13\" rx=\"3\" fill=\"{c}\"/><text x=\"382\" y=\"{y + 11}\" font-size=\"14\" fill=\"{ink}\">{_esc(labels[i])}  {share * 100:.1}%</text>"
+        at = to
+    return o + "</svg>"
+## Bars drawn with characters, for the terminal.
+func text_bars(labels: [text], values: [float], width: int = 40) -> text
+    let w = labels.map(l -> l.length()).max() or 0
+    let m = max(values.max() or 1.0, 1e-300)
+    return [l.pad_right(w) + " " + "█" * round(values[i] / m * width) + " " + _num(values[i]) for i, l in labels].join("\n")

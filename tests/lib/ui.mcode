@@ -1,0 +1,67 @@
+# gui, game, sound, live, desktop (the parts that need no screen)
+use game
+use sound
+use live
+use web
+use html
+use http
+use json
+use websocket
+use image
+use desktop
+
+func counter(ui: live.Page) -> () -> html.Html
+    var count = 0
+    var name = ""
+    let todo: [text] = []
+    return () -> html.div([
+        html.h1("Count: {count}"),
+        ui.button("Add", () -> count += 1),
+        ui.input(name, v -> name = v),
+        html.p("Hi {name}"),
+        ui.enter(v -> todo.add(v)),
+        html.bullets(todo)])
+
+test "live pages"
+    let app = web.app()
+    live.page(app, "/", "Counter", counter)
+    let port = app.start_in_background()
+    let r = http.get("http://127.0.0.1:{port}/").text()
+    assert "Count: 0" in r and "<script>" in r and "new WebSocket" in r
+    let w = websocket.connect("ws://127.0.0.1:{port}/")
+    assert "Count: 0" in w.receive()!
+    w.send(json.write(["e1", ""]))
+    assert "Count: 1" in w.receive()!
+    w.send(json.write(["e2", "<Ali>"]))
+    assert "Hi &lt;Ali&gt;" in w.receive()!
+    w.send(json.write(["e3", "milk"]))
+    let last = w.receive()!
+    assert "<li>milk</li>" in last and "Count: 1" in last
+    # another visitor has an own page
+    let v = websocket.connect("ws://127.0.0.1:{port}/")
+    assert "Count: 0" in v.receive()!
+    app.stop()
+
+test "private desktop server"
+    let app = web.app()
+    app.get("/", _ -> "inside")
+    app.require_key("abc")
+    let base = "http://127.0.0.1:{app.start_in_background()}/"
+    assert http.get(base).status == 403 and http.get(base + "?key=x").status == 403
+    let r = http.request("GET", base + "?key=abc", follow: false)
+    assert r.status == 303 and http.get(base, {"Cookie": r.header("set-cookie").before(";")}).text() == "inside"
+    app.stop()
+
+test "sprites"
+    let a = game.box(0, 0, 10, 10)
+    a.speed_x = 100
+    a.move(0.5)
+    assert a.x == 50 and a.touches(game.box(55, 5, 10, 10)) and not a.touches(game.box(61, 0, 5, 5))
+    a.x = 200
+    assert a.keep_inside(100, 100) and a.x == 90
+
+test "sound"
+    assert abs(sound.pitch("A4") - 440) < 0.001 and abs(sound.pitch("C4") - 261.6256) < 0.001 and abs(sound.pitch("Bb3") - 233.0819) < 0.001
+    let s = sound.tone(440, 0.1)
+    assert s.samples.length() == 4410 and s.to_wav().length() == 44 + 8820 and s.to_wav().slice(0, 4) == bytes("RIFF")
+    assert sound.melody("C4 - E4:2", 0.1).samples.length() == 4 * 4410 and sound.effect("coin").seconds() > 0.2

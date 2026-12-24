@@ -1,0 +1,92 @@
+# Breakout: move with the arrow keys or the mouse, start with space
+use game
+use sound
+use random
+use math
+
+let width = 640
+let height = 480
+let colors = ["#ef6c57", "#ff9f43", "#ffd166", "#17a398", "#5b8def"]
+
+type State
+    paddle: game.Sprite
+    ball: game.Sprite
+    bricks: [game.Sprite]
+    score = 0
+    lives = 3
+    playing = false
+
+func make_bricks() -> [game.Sprite]
+    return [game.box(20 + c * 60, 50 + r * 24, 54, 18, colors[r]) for r in 0..<5 for c in 0..<10]
+
+func new_state() -> State = State(game.box(270, 440, 100, 14, "#f4f4f8"), game.box(314, 424, 12, 12), make_bricks())
+
+var s = new_state()
+let coin = sound.effect("coin")
+let bounce = sound.effect("click")
+let lost = sound.effect("lose")
+
+func move_ball(dt: float)
+    let b = s.ball
+    b.move(dt)
+    if b.x < 0 or b.x > width - b.width
+        b.speed_x = -b.speed_x
+        b.keep_inside(width, height * 2)
+    if b.y < 0
+        b.speed_y = abs(b.speed_y)
+    if b.touches(s.paddle) and b.speed_y > 0
+        # the ball flies away from the middle of the paddle
+        let part = (b.x + b.width / 2 - s.paddle.x) / s.paddle.width - 0.5
+        let angle = part * 2.2
+        let speed = 330.0 + s.score * 0.4
+        b.speed_x = speed * math.sin(angle)
+        b.speed_y = -speed * math.cos(angle)
+        bounce.play()
+    for brick in s.bricks
+        if b.touches(brick)
+            brick.alive = false
+            b.speed_y = -b.speed_y
+            s.score += 10
+            coin.play()
+            break
+    s.bricks = s.bricks.filter(x -> x.alive)
+    if b.y > height
+        s.lives -= 1
+        s.playing = false
+        lost.play()
+
+func step(dt: float)
+    let p = s.paddle
+    if game.key("left")
+        p.x -= 480 * dt
+    if game.key("right")
+        p.x += 480 * dt
+    if game.mouse()
+        p.x = game.mouse_x() - p.width / 2
+    p.keep_inside(width, height)
+    if s.playing
+        move_ball(dt)
+    else
+        s.ball.x = p.x + p.width / 2 - 6
+        s.ball.y = p.y - 13
+        if game.pressed("space") or game.clicked()
+            if s.lives == 0
+                s = new_state()
+            s.ball.speed_x = random.float(-150, 150)
+            s.ball.speed_y = -320
+            s.playing = true
+    if s.bricks.is_empty()
+        s.bricks = make_bricks()
+        s.playing = false
+
+game.run("Breakout", width, height) do p, dt
+    step(dt)
+    p.gradient(0, 0, width, height, "#1b1b2f", "#2d2a4a")
+    for b in s.bricks
+        p.round_rect(b.x, b.y, b.width, b.height, 4, b.color)
+    p.round_rect(s.paddle.x, s.paddle.y, s.paddle.width, s.paddle.height, 7, s.paddle.color)
+    p.circle(s.ball.x + 6, s.ball.y + 6, 6, "#ffffff")
+    p.text("Score {s.score}", 20, 12, 18, "white")
+    p.text("Lives {s.lives}", width - 20, 12, 18, "white", align: "right")
+    if not s.playing
+        p.text(if s.lives > 0 then "Press space" else "Game over", width / 2, 260, 34, "white", align: "center")

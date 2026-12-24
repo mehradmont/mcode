@@ -1,0 +1,45 @@
+## Turns a web application into a desktop program with its own window
+use web
+use system
+use files
+use path
+use process
+use time
+
+extern func _wait(pid: int) -> bool = "sys_wait"
+
+func _browser() -> text?
+    let own = system.env("MCODE_BROWSER") # another browser, for example for tests
+    if own != none
+        return own
+    let places = [("ProgramFiles(x86)", "Microsoft\\Edge\\Application\\msedge.exe"), ("ProgramFiles", "Microsoft\\Edge\\Application\\msedge.exe"), ("ProgramFiles", "Google\\Chrome\\Application\\chrome.exe"), ("ProgramFiles(x86)", "Google\\Chrome\\Application\\chrome.exe"), ("LOCALAPPDATA", "Google\\Chrome\\Application\\chrome.exe")]
+    for (v, p) in places
+        let f = path.join(system.env(v) or "", p)
+        if files.is_file(f)
+            return f
+    return none
+## Opens an address in a window without browser buttons and waits until it is closed.
+func open_window(address: text, name: text, width: int = 1000, height: int = 700)
+    let b = _browser()
+    if b == none
+        system.open(address)
+        while true
+            time.sleep(3600)
+        return
+    let plain = [c for c in name.chars() if c.is_letter() or c.is_digit()].join("")
+    var profile = files.app_data(path.join("Mcode Apps", plain))
+    # a browser that already runs with this profile would take the window over and end at once
+    for n in 2..20
+        if not files.exists(path.join(profile, "lockfile"))
+            break
+        profile = files.app_data(path.join("Mcode Apps", "{plain}{n}"))
+    let id = process.start("{process.quote(b)} --app={address} --user-data-dir={process.quote(profile)} --window-size={width},{height} --no-first-run --no-default-browser-check --disable-features=Translate")
+    _wait(id)
+## Shows a web application as a desktop program: desktop.run(app, "Notes")
+func run(app: web.App, name: text, width: int = 1000, height: int = 700)
+    let port = app.start_in_background()
+    # other programs on this computer must know the key to get in
+    let key = web.new_key()
+    app.require_key(key)
+    open_window("http://127.0.0.1:{port}/?key={key}", name, width, height)
+    app.stop()

@@ -1,0 +1,39 @@
+# NAME - a small game: catch the falling stars with the arrow keys
+use game
+use random
+use sound
+
+let width = 480
+let height = 600
+let basket = game.box(200, 560, 90, 16, "#ffd166")
+var stars: [game.Sprite] = []
+var points = 0
+var wait = 0.0
+let catch_sound = sound.effect("coin")
+
+game.run("NAME", width, height) do picture, dt
+    # move
+    if game.key("left")
+        basket.x -= 420 * dt
+    if game.key("right")
+        basket.x += 420 * dt
+    basket.keep_inside(width, height)
+    wait -= dt
+    if wait < 0
+        wait = 0.6
+        let star = game.box(random.float(10, width - 30), -20, 18, 18, "#5b8def")
+        star.speed_y = random.float(140, 260)
+        stars.add(star)
+    for s in stars
+        s.move(dt)
+        if s.touches(basket)
+            s.alive = false
+            points += 1
+            catch_sound.play()
+    stars = stars.filter(s -> s.alive and s.y < height)
+    # draw
+    picture.gradient(0, 0, width, height, "#1b1b2f", "#3a3560")
+    for s in stars
+        picture.circle(s.x + 9, s.y + 9, 9, s.color)
+    picture.round_rect(basket.x, basket.y, basket.width, basket.height, 8, basket.color)
+    picture.text("{points}", 20, 16, 26, "white")

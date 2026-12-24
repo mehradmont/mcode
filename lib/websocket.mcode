@@ -1,0 +1,125 @@
+## Live two-way connections with browsers and services
+use socket
+use crypto
+use encoding
+use url
+use parallel
+
+type Connection
+    _c: socket.Connection
+    _client: bool
+    _open = true
+    _lock: parallel.Lock = parallel.lock()
+    ## Room for your own data about this connection.
+    data: {text: any} = {}
+    func is_open() -> bool = my._open
+    func _frame(op: int, body: bytes) -> bool
+        let n = body.length()
+        let h = bytes([128 | op])
+        let m = if my._client then 128 else 0
+        if n < 126
+            h.add(m | n)
+        else if n < 65536
+            h.add(m | 126)
+            h.add(n >> 8)
+            h.add(n & 255)
+        else
+            h.add(m | 127)
+            for i in 7..0 by -1
+                h.add((n >> (i * 8)) & 255)
+        if my._client
+            let k = crypto.random_bytes(4)
+            h.extend_with(k)
+            let b = body.slice(0)
+            for i in 0..<n
+                b[i] = b[i] ^ k[i & 3]
+            h.extend_with(b)
+        else
+            h.extend_with(body)
+        return my._lock.get(() -> my._c.send(h))
+    ## Sends a text; false when the connection is gone.
+    func send(message: text) -> bool
+        if my._open and not me._frame(1, bytes(message))
+            my._open = false
+        return my._open
+    func send_bytes(data: bytes) -> bool = my._open and me._frame(2, data)
+    ## Waits for the next message; none when the connection is closed.
+    func receive() -> text?
+        let b = me.receive_bytes()
+        return if b == none then none else text(b)
+    func receive_bytes() -> bytes?
+        let out = bytes()
+        while my._open
+            let h = my._c.receive_exactly(2)
+            if h == none
+                break
+            let op = h[0] & 15
+            var n = h[1] & 127
+            if n >= 126
+                let l = my._c.receive_exactly(if n == 126 then 2 else 8)
+                if l == none
+                    break
+                n = 0
+                for x in l
+                    n = n * 256 + x
+            if n < 0 or n + out.length() > 64 * 1024 * 1024
+                break
+            var key = bytes()
+            if h[1] & 128 != 0
+                let k = my._c.receive_exactly(4)
+                if k == none
+                    break
+                key = k
+            let body = if n == 0 then bytes() else my._c.receive_exactly(n)
+            if body == none
+                break
+            if key.length() == 4
+                for i in 0..<n
+                    body[i] = body[i] ^ key[i & 3]
+            if op == 8
+                me._frame(8, body)
+                break
+            else if op == 9
+                me._frame(10, body)
+            else if op < 3
+                out.extend_with(body)
+                if h[0] & 128 != 0
+                    return out
+        my._open = false
+        my._c.close()
+        return none
+    ## Reads until closed: for message in connection
+    func next() -> text? = me.receive()
+    func close()
+        if my._open
+            me._frame(8, bytes([3, 232]))
+            my._open = false
+            my._c.close()
+
+## The answer to a browser's key; used by web servers.
+func accept_key(key: text) -> text = encoding.to_base64(crypto.sha1_bytes(bytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+## Wraps a connection after the handshake; used by web servers.
+func from_server(c: socket.Connection) -> Connection = Connection(c, false)
+
+## Connects to an address such as "ws://localhost:8080/chat".
+func connect(address: text) -> Connection
+    let u = url.parse(address)
+    if u.scheme != "ws"
+        fail error("only ws:// addresses can be opened here", kind: "network")
+    let c = socket.connect(u.host, if u.port == 0 then 80 else u.port)
+    let key = encoding.to_base64(crypto.random_bytes(16))
+    let path = (if u.path.is_empty() then "/" else u.path) + (if u.query.is_empty() then "" else "?" + u.query)
+    c.send("GET {path} HTTP/1.1\r\nHost: {u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    let first = c.receive_line() or ""
+    if " 101" not in first
+        fail error("the server did not accept the connection: {first}", kind: "network")
+    var good = false
+    while true
+        let l = c.receive_line() or ""
+        if l.is_empty()
+            break
+        if l.before(":").lower() == "sec-websocket-accept"
+            good = l.after(":").trim() == accept_key(key)
+    if not good
+        fail error("the server gave a wrong answer", kind: "network")
+    return Connection(c, true)

@@ -1,0 +1,215 @@
+## More containers: queue, stack, priority queue, counter, tree and more
+
+## First in, first out.
+type Queue<T>
+    _items: [T] = []
+    _at = 0
+    func add(item: T)
+        my._items.add(item)
+    ## Takes the oldest item, or none.
+    func take() -> T?
+        if my._at >= my._items.length()
+            return none
+        let v = my._items[my._at]
+        my._at += 1
+        if my._at > 64 and my._at * 2 > my._items.length()
+            my._items = my._items.drop(my._at)
+            my._at = 0
+        return v
+    func peek() -> T? = my._items.get(my._at)
+    func length() -> int = my._items.length() - my._at
+    func is_empty() -> bool = me.length() == 0
+    func to_list() -> [T] = my._items.drop(my._at)
+
+## Last in, first out.
+type Stack<T>
+    _items: [T] = []
+    func push(item: T)
+        my._items.add(item)
+    func pop() -> T? = if my._items.is_empty() then none else my._items.pop()
+    func peek() -> T? = my._items.last()
+    func length() -> int = my._items.length()
+    func is_empty() -> bool = my._items.is_empty()
+    func to_list() -> [T] = my._items.copy()
+
+## Always gives the item with the smallest priority first.
+type PriorityQueue<T>
+    _heap: [(float, int, T)] = []
+    _count = 0
+    func _less(a: int, b: int) -> bool
+        let x = my._heap[a]
+        let y = my._heap[b]
+        return x.0 < y.0 or (x.0 == y.0 and x.1 < y.1)
+    func add(item: T, priority: float)
+        my._heap.add((priority, my._count, item))
+        my._count += 1
+        var i = my._heap.length() - 1
+        while i > 0 and me._less(i, (i - 1) // 2)
+            my._heap.swap(i, (i - 1) // 2)
+            i = (i - 1) // 2
+    ## Takes the first item, or none.
+    func take() -> T?
+        let r = me.take_pair()
+        return if r == none then none else r.1
+    ## Takes the first item with its priority.
+    func take_pair() -> (float, T)?
+        if my._heap.is_empty()
+            return none
+        let top = my._heap[0]
+        let last = my._heap.pop()
+        let n = my._heap.length()
+        if n > 0
+            my._heap[0] = last
+            var i = 0
+            while true
+                var s = i
+                if i * 2 + 1 < n and me._less(i * 2 + 1, s)
+                    s = i * 2 + 1
+                if i * 2 + 2 < n and me._less(i * 2 + 2, s)
+                    s = i * 2 + 2
+                if s == i
+                    break
+                my._heap.swap(i, s)
+                i = s
+        return (top.0, top.2)
+    func peek() -> T? = if my._heap.is_empty() then none else my._heap[0].2
+    func length() -> int = my._heap.length()
+    func is_empty() -> bool = my._heap.is_empty()
+
+## Counts how often things occur.
+type Counter<T>
+    _counts: {T: int} = {}
+    func add(item: T, times: int = 1)
+        my._counts[item] = my._counts.get_or(item, 0) + times
+    func add_all(items: [T])
+        for x in items
+            me.add(x)
+    func count(item: T) -> int = my._counts.get_or(item, 0)
+    func total() -> int = my._counts.values().sum()
+    ## Items with their counts, the most frequent first.
+    func most_common(n: int = 1000000000) -> [(T, int)] = my._counts.pairs().sort_down_by(p -> p.1).take(n)
+    func to_map() -> {T: int} = my._counts.copy()
+## Counts the items of a list.
+func count<T>(items: [T]) -> Counter<T>
+    let c: Counter<T> = Counter()
+    c.add_all(items)
+    return c
+
+## Remembers only the newest items.
+type Recent<T>
+    limit: int
+    _items: [T] = []
+    func add(item: T)
+        my._items.add(item)
+        if my._items.length() >= my.limit * 2
+            my._items = me.to_list()
+    func to_list() -> [T] = my._items.drop(max(my._items.length() - my.limit, 0))
+    func length() -> int = min(my._items.length(), my.limit)
+
+## Looks up in both directions.
+type TwoWayMap<A, B>
+    _ab: {A: B} = {}
+    _ba: {B: A} = {}
+    func set(a: A, b: B)
+        me.remove(a)
+        if b in my._ba
+            my._ab.remove(my._ba[b])
+        my._ab[a] = b
+        my._ba[b] = a
+    func right(a: A) -> B? = my._ab.get(a)
+    func left(b: B) -> A? = my._ba.get(b)
+    func remove(a: A)
+        if a in my._ab
+            my._ba.remove(my._ab[a])
+            my._ab.remove(a)
+    func length() -> int = my._ab.length()
+
+## Finds words by how they begin.
+type WordTree
+    _next: {text: WordTree} = {}
+    _end = false
+    func add(word: text)
+        var n = me
+        for c in word
+            if c not in n._next
+                n._next[c] = WordTree()
+            n = n._next[c]
+        n._end = true
+    func contains(word: text) -> bool
+        let n = me._walk(word)
+        return n != none and n._end
+    func _walk(word: text) -> WordTree?
+        var n = me
+        for c in word
+            if c not in n._next
+                return none
+            n = n._next[c]
+        return n
+    ## All words that start with a text.
+    func starting_with(start: text) -> [text]
+        let out: [text] = []
+        let n = me._walk(start)
+        if n != none
+            n._collect(start, out)
+        return out
+    func _collect(at: text, out: [text])
+        if my._end
+            out.add(at)
+        for c in my._next.keys().sort()
+            my._next[c]._collect(at + c, out)
+
+## Groups things that belong together (union-find).
+type Groups
+    _up: [int] = []
+    func init()
+        my._up = []
+    func add() -> int
+        my._up.add(my._up.length())
+        return my._up.length() - 1
+    func find(i: int) -> int
+        var x = i
+        while my._up[x] != x
+            my._up[x] = my._up[my._up[x]]
+            x = my._up[x]
+        return x
+    ## Joins two groups; false when they already were one.
+    func join(a: int, b: int) -> bool
+        let x = me.find(a)
+        let y = me.find(b)
+        if x == y
+            return false
+        my._up[x] = y
+        return true
+    func together(a: int, b: int) -> bool = me.find(a) == me.find(b)
+
+## The position of an item in a sorted list, or where it would belong.
+func search_sorted<T>(items: [T], item: T) -> int
+    var lo = 0
+    var hi = items.length()
+    while lo < hi
+        let mid = (lo + hi) // 2
+        if items[mid] < item
+            lo = mid + 1
+        else
+            hi = mid
+    return lo
+## Every order of the items.
+func permutations<T>(items: [T]) -> [[T]]
+    if items.length() <= 1
+        return [items.copy()]
+    let out: [[T]] = []
+    for i in 0..<items.length()
+        let rest = items.copy()
+        rest.remove_at(i)
+        for p in permutations(rest)
+            out.add([items[i]] + p)
+    return out
+## Every way to pick n of the items.
+func combinations<T>(items: [T], n: int) -> [[T]]
+    if n == 0
+        return [[]]
+    let out: [[T]] = []
+    for i in 0..items.length() - n
+        for c in combinations(items.drop(i + 1), n - 1)
+            out.add([items[i]] + c)
+    return out

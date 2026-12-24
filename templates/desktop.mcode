@@ -1,0 +1,16 @@
+# NAME - a desktop program whose window is drawn with HTML and CSS
+use web
+use live
+use html
+use desktop
+
+func main_page(ui: live.Page) -> () -> html.Html
+    var count = 0
+    return () -> html.div([
+        html.h1("NAME"),
+        html.p("You clicked {count} times."),
+        ui.button("Click me", () -> count += 1)])
+
+let app = web.app()
+live.page(app, "/", "NAME", main_page)
+desktop.run(app, "NAME", 720, 480)

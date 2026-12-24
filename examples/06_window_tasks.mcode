@@ -1,0 +1,53 @@
+# A small task list with a real Windows window
+use gui
+use files
+use json
+use path
+
+type Task
+    title: text
+    done = false
+
+let place = path.join(files.app_data("Mcode Tasks"), "tasks.json")
+let tasks: [Task] = []
+if files.exists(place)
+    for item in json.parse(files.read(place))
+        tasks.add(Task(item.title, item.done))
+
+let w = gui.window("My tasks", 520, 460)
+w.title("My tasks")
+let top = w.row()
+let entry = top.input()
+let add = top.button("Add")
+let list = w.table(["Task", "Done"])
+let info = w.label()
+
+func refresh()
+    list.set_rows([[t.title, if t.done then "yes" else ""] for t in tasks])
+    info.set_text("{tasks.count(t -> not t.done)} open, {tasks.length()} in total")
+    files.write(place, json.write(tasks))
+
+func add_task()
+    if entry.text().trim() != ""
+        tasks.add(Task(entry.text().trim()))
+        entry.set_text("").focus()
+        refresh()
+
+add.on_click(add_task)
+entry.on_enter(add_task)
+let buttons = w.row()
+buttons.button("Done / open") do
+    let i = list.index()
+    if i >= 0
+        tasks[i].done = not tasks[i].done
+        refresh()
+        list.set_index(i)
+buttons.button("Delete") do
+    let i = list.index()
+    if i >= 0 and gui.confirm("Delete '{tasks[i].title}'?")
+        tasks.remove_at(i)
+        refresh()
+w.menu("File", [("Quit", () -> w.close())])
+w.menu("Help", [("About", () -> gui.message("Written in Mcode", "About"))])
+refresh()
+w.run()

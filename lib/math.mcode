@@ -1,0 +1,163 @@
+## Mathematics: constants, roots, trigonometry, primes and more
+
+let pi = 3.141592653589793
+let tau = 6.283185307179586
+let e = 2.718281828459045
+extern func _strtod_inf() -> float = "ma_inf"
+## Positive infinity.
+let infinity = _strtod_inf()
+
+extern func sqrt(x: float) -> float = "ma_sqrt"
+extern func cbrt(x: float) -> float = "cbrt"
+extern func sin(x: float) -> float = "sin"
+extern func cos(x: float) -> float = "cos"
+extern func tan(x: float) -> float = "tan"
+extern func asin(x: float) -> float = "asin"
+extern func acos(x: float) -> float = "acos"
+extern func atan(x: float) -> float = "atan"
+## The angle of the point (x, y), in radians.
+extern func atan2(y: float, x: float) -> float = "atan2"
+extern func sinh(x: float) -> float = "sinh"
+extern func cosh(x: float) -> float = "cosh"
+extern func tanh(x: float) -> float = "tanh"
+extern func exp(x: float) -> float = "exp"
+extern func _ln(x: float) -> float = "log"
+## The natural logarithm, or the logarithm for another base.
+func log(x: float, base: float = 0.0) -> float
+    if x <= 0
+        fail error("a logarithm needs a number above zero", kind: "math")
+    return if base == 0 then _ln(x) else _ln(x) / _ln(base)
+extern func log2(x: float) -> float = "log2"
+extern func log10(x: float) -> float = "log10"
+extern func pow(x: float, y: float) -> float = "pow"
+## The length of the diagonal: hypot(3, 4) is 5.
+extern func hypot(x: float, y: float) -> float = "hypot"
+## Cuts off the decimals.
+func truncate(x: float) -> int = int(x)
+## The part after the decimal point.
+func fraction(x: float) -> float = x - float(int(x))
+
+func degrees(radians: float) -> float = radians * 180 / pi
+func radians(degrees: float) -> float = degrees * pi / 180
+
+## -1, 0 or 1.
+func sign(x: float) -> int = if x > 0 then 1 else if x < 0 then -1 else 0
+func is_close(a: float, b: float, tolerance: float = 0.000000001) -> bool = abs(a - b) <= tolerance * max(1.0, max(abs(a), abs(b)))
+## A value between a and b: lerp(0, 10, 0.5) is 5.
+func lerp(a: float, b: float, t: float) -> float = a + (b - a) * t
+## Moves a number from one range to another.
+func map_range(x: float, from_low: float, from_high: float, to_low: float, to_high: float) -> float
+    return to_low + (x - from_low) * (to_high - to_low) / (from_high - from_low)
+
+## The greatest common divisor.
+func gcd(a: int, b: int) -> int
+    var x = abs(a)
+    var y = abs(b)
+    while y != 0
+        x, y = y, x % y
+    return x
+## The least common multiple.
+func lcm(a: int, b: int) -> int = if a == 0 or b == 0 then 0 else abs(a // gcd(a, b) * b)
+
+func factorial(n: int) -> int
+    if n < 0 or n > 20
+        fail error("factorial works for 0 to 20 (use the library 'bigint' for more)", kind: "math")
+    var r = 1
+    for i in 2..n
+        r *= i
+    return r
+
+func is_prime(n: int) -> bool
+    if n < 4
+        return n > 1
+    if n % 2 == 0 or n % 3 == 0
+        return false
+    var i = 5
+    while i * i <= n
+        if n % i == 0 or n % (i + 2) == 0
+            return false
+        i += 6
+    return true
+
+## All primes up to a limit.
+func primes(limit: int) -> [int]
+    let out: [int] = []
+    if limit < 2
+        return out
+    let gone = list_of(limit + 1, false)
+    for i in 2..limit
+        if not gone[i]
+            out.add(i)
+            var j = i * i
+            while j <= limit
+                gone[j] = true
+                j += i
+    return out
+
+## The prime factors: factors(12) is [2, 2, 3].
+func factors(n: int) -> [int]
+    let out: [int] = []
+    var m = abs(n)
+    var d = 2
+    while d * d <= m
+        while m % d == 0
+            out.add(d)
+            m = m // d
+        d += if d == 2 then 1 else 2
+    if m > 1
+        out.add(m)
+    return out
+
+## The nth Fibonacci number.
+func fibonacci(n: int) -> int
+    var a = 0
+    var b = 1
+    repeat n
+        a, b = b, a + b
+    return a
+
+## In how many ways can k things be picked from n, ignoring order?
+func combinations(n: int, k: int) -> int
+    if k < 0 or k > n
+        return 0
+    var r = 1
+    for i in 1..min(k, n - k)
+        r = r * (n - i + 1) // i
+    return r
+## In how many ways can k things be picked from n, in order?
+func permutations(n: int, k: int) -> int
+    if k < 0 or k > n
+        return 0
+    var r = 1
+    for i in 0..<k
+        r *= n - i
+    return r
+
+## The area under a function between a and b.
+func integrate(f: (float) -> float, a: float, b: float, steps: int = 1000) -> float
+    let n = if steps % 2 == 0 then steps else steps + 1
+    let h = (b - a) / n
+    var s = f(a) + f(b)
+    for i in 1..<n
+        s += f(a + i * h) * (if i % 2 == 0 then 2.0 else 4.0)
+    return s * h / 3
+## The slope of a function at x.
+func derivative(f: (float) -> float, x: float) -> float = (f(x + 0.00001) - f(x - 0.00001)) / 0.00002
+## Finds where a function crosses zero between a and b.
+func solve(f: (float) -> float, a: float, b: float) -> float
+    var lo = a
+    var hi = b
+    var flo = f(lo)
+    if flo * f(hi) > 0
+        fail error("solve needs a start and an end where the function has different signs", kind: "math")
+    repeat 200
+        let mid = (lo + hi) / 2
+        let v = f(mid)
+        if v == 0
+            return mid
+        if (v < 0) == (flo < 0)
+            lo = mid
+            flo = v
+        else
+            hi = mid
+    return (lo + hi) / 2

@@ -1,0 +1,5 @@
+counts: {text: int} = {}
+for i in 1..2_000_000
+    k = "w{i % 5000}"
+    counts[k] = counts.get_or(k, 0) + 1
+say counts.length, counts["w42"]

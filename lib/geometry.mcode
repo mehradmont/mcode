@@ -1,0 +1,84 @@
+## Points, rectangles, circles and polygons
+
+type Vector(x: float, y: float)
+    func plus(o: Vector) -> Vector = Vector(my.x + o.x, my.y + o.y)
+    func minus(o: Vector) -> Vector = Vector(my.x - o.x, my.y - o.y)
+    func times(k: float) -> Vector = Vector(my.x * k, my.y * k)
+    func length() -> float = (my.x * my.x + my.y * my.y) ** 0.5
+    func distance(o: Vector) -> float = (me - o).length()
+    func dot(o: Vector) -> float = my.x * o.x + my.y * o.y
+    ## The same direction with length 1.
+    func unit() -> Vector
+        let l = me.length()
+        return if l == 0 then me else Vector(my.x / l, my.y / l)
+    ## Turned around the origin, in degrees.
+    func rotate(degrees: float) -> Vector
+        let a = degrees * 0.017453292519943295
+        return Vector(my.x * _cos(a) - my.y * _sin(a), my.x * _sin(a) + my.y * _cos(a))
+    ## The direction in degrees.
+    func angle() -> float = _atan2(my.y, my.x) * 57.29577951308232
+extern func _sin(x: float) -> float = "sin"
+extern func _cos(x: float) -> float = "cos"
+extern func _asin(x: float) -> float = "asin"
+extern func _atan2(y: float, x: float) -> float = "atan2"
+
+type Rect(x: float, y: float, width: float, height: float)
+    func right() -> float = my.x + my.width
+    func bottom() -> float = my.y + my.height
+    func center() -> Vector = Vector(my.x + my.width / 2, my.y + my.height / 2)
+    func area() -> float = my.width * my.height
+    func contains(p: Vector) -> bool = p.x >= my.x and p.y >= my.y and p.x < me.right() and p.y < me.bottom()
+    ## Do two rectangles overlap?
+    func touches(o: Rect) -> bool = my.x < o.right() and o.x < me.right() and my.y < o.bottom() and o.y < me.bottom()
+    func overlap(o: Rect) -> Rect?
+        if not me.touches(o)
+            return none
+        let a = max(my.x, o.x)
+        let b = max(my.y, o.y)
+        return Rect(a, b, min(me.right(), o.right()) - a, min(me.bottom(), o.bottom()) - b)
+type Circle(x: float, y: float, radius: float)
+    func area() -> float = 3.141592653589793 * my.radius ** 2
+    func contains(p: Vector) -> bool = Vector(my.x, my.y).distance(p) <= my.radius
+    func touches(o: Circle) -> bool = Vector(my.x, my.y).distance(Vector(o.x, o.y)) <= my.radius + o.radius
+    func touches_rect(r: Rect) -> bool = Vector(my.x, my.y).distance(Vector(clamp(my.x, r.x, r.right()), clamp(my.y, r.y, r.bottom()))) <= my.radius
+type Polygon(points: [Vector])
+    func area() -> float
+        var s = 0.0
+        for i, p in my.points
+            let q = my.points[(i + 1) % my.points.length()]
+            s += p.x * q.y - q.x * p.y
+        return abs(s) / 2
+    func outline() -> float
+        var s = 0.0
+        for i, p in my.points
+            s += p.distance(my.points[(i + 1) % my.points.length()])
+        return s
+    func contains(p: Vector) -> bool
+        var inside = false
+        for i, a in my.points
+            let b = my.points[i - 1]
+            if (a.y > p.y) != (b.y > p.y) and p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+                inside = not inside
+        return inside
+## The smallest polygon around some points.
+func hull(points: [Vector]) -> Polygon
+    let ps = points.map(p -> (p.x, p.y)).unique().sort()
+    if ps.length() < 3
+        return Polygon(points)
+    func half(list: [(float, float)]) -> [(float, float)]
+        let out: [(float, float)] = []
+        for p in list
+            while out.length() > 1
+                let a = out[-2]
+                let b = out[-1]
+                if (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) > 0
+                    break
+                out.pop()
+            out.add(p)
+        return out.slice(0, out.length() - 1)
+    return Polygon((half(ps) + half(ps.reverse())).map(p -> Vector(p.0, p.1)))
+## The distance in kilometers between two places on earth.
+func earth_distance(latitude1: float, longitude1: float, latitude2: float, longitude2: float) -> float
+    let k = 0.017453292519943295
+    let a = _sin((latitude2 - latitude1) * k / 2) ** 2 + _cos(latitude1 * k) * _cos(latitude2 * k) * _sin((longitude2 - longitude1) * k / 2) ** 2
+    return 12742.0176 * _asin(min(a ** 0.5, 1.0))

@@ -1,0 +1,182 @@
+## XML documents: read, search and write
+
+extern func escape(value: text) -> text = "html_escape"
+extern func _read(p: text) -> text = "fs_read_text"
+
+type Element
+    name: text
+    attributes: {text: text} = {}
+    children: [Element] = []
+    ## The text directly inside this element.
+    text = ""
+    ## An attribute, or "" when it is missing.
+    func attribute(name: text) -> text = my.attributes.get(name) or ""
+    ## The first child with a name, or none.
+    func child(name: text) -> Element?
+        for c in my.children
+            if c.name == name
+                return c
+        return none
+    func all(name: text) -> [Element] = my.children.filter(c -> c.name == name)
+    ## Every element with a name, at any depth.
+    func find(name: text) -> [Element]
+        let out: [Element] = []
+        for c in my.children
+            if c.name == name
+                out.add(c)
+            out.add_all(c.find(name))
+        return out
+    ## The text of a child, or "".
+    func text_of(name: text) -> text
+        let c = me.child(name)
+        return if c == none then "" else c.text
+    ## Adds a new child and returns it.
+    func add(name: text, content: text = "", attributes: {text: text} = {}) -> Element
+        let e = Element(name, attributes, [], content)
+        my.children.add(e)
+        return e
+    func write(level: int = 0) -> text
+        let pad = "  " * level
+        var out = pad + "<" + my.name
+        for k, v in my.attributes
+            out += " {k}=\"{escape(v)}\""
+        if my.children.is_empty() and my.text.is_empty()
+            return out + "/>\n"
+        out += ">" + escape(my.text)
+        if not my.children.is_empty()
+            out += "\n"
+            for c in my.children
+                out += c.write(level + 1)
+            out += pad
+        return out + "</{my.name}>\n"
+    func to_text() -> text = me.write()
+
+func element(name: text, attributes: {text: text} = {}, content: text = "") -> Element = Element(name, attributes, [], content)
+
+let _named = {"lt": "<", "gt": ">", "amp": "&", "quot": "\"", "apos": "'", "nbsp": "\u{a0}"}
+## Turns &lt; and &#65; back into characters.
+func unescape(value: text) -> text
+    if "&" not in value
+        return value
+    let parts = value.split("&")
+    var out = parts[0]
+    for p in parts.drop(1)
+        let i = p.index_of(";")
+        let n = if i > 0 then p.slice(0, i) else ""
+        let code = if n.starts_with("#x") then _hex(n.slice(2)) else if n.starts_with("#") then n.slice(1).to_int() else none
+        if code != none
+            out += char(code) + p.slice(i + 1)
+        else if n in _named
+            out += _named[n] + p.slice(i + 1)
+        else
+            out += "&" + p
+    return out
+func _hex(t: text) -> int?
+    var r = 0
+    for c in t.lower()
+        let d = "0123456789abcdef".index_of(c)
+        if d < 0
+            return none
+        r = r * 16 + d
+    return r
+
+type _Reader
+    s: text
+    at = 0
+    func bad(why: text) -> Element
+        fail error("invalid XML at line {my.s.slice(0, my.at).count("\n") + 1}: {why}", kind: "xml")
+    func skip_to(end: text)
+        let i = my.s.find(end, my.at)
+        if i == none
+            me.bad("'{end}' is missing")
+        else
+            my.at = i + end.length()
+    func space()
+        while my.at < my.s.length() and my.s[my.at].is_space()
+            my.at += 1
+    func word() -> text
+        let a = my.at
+        while my.at < my.s.length() and my.s[my.at] not in " \t\r\n=/><"
+            my.at += 1
+        return my.s.slice(a, my.at)
+    # skips comments and declarations
+    func misc()
+        repeat 1000000
+            me.space()
+            if my.s.slice(my.at, my.at + 4) == "<!--"
+                me.skip_to("-->")
+            else if my.s.slice(my.at, my.at + 2) == "<?"
+                me.skip_to("?>")
+            else if my.s.slice(my.at, my.at + 2) == "<!"
+                me.skip_to(">")
+            else
+                return
+    func element() -> Element
+        if my.at >= my.s.length() or my.s[my.at] != "<"
+            return me.bad("an element is missing")
+        my.at += 1
+        let e = Element(me.word())
+        if e.name.is_empty()
+            me.bad("an element needs a name")
+        while true
+            me.space()
+            if my.at >= my.s.length()
+                me.bad("<{e.name}> is never closed")
+            if my.s.slice(my.at, my.at + 2) == "/>"
+                my.at += 2
+                return e
+            if my.s[my.at] == ">"
+                my.at += 1
+                break
+            let k = me.word()
+            me.space()
+            if k.is_empty() or my.at >= my.s.length() or my.s[my.at] != "="
+                me.bad("an attribute of <{e.name}> needs a value")
+            my.at += 1
+            me.space()
+            let q = my.s.slice(my.at, my.at + 1)
+            if q != "\"" and q != "'"
+                me.bad("an attribute value needs quotes")
+            let a = my.at + 1
+            my.at = a
+            me.skip_to(q)
+            e.attributes[k] = unescape(my.s.slice(a, my.at - 1))
+        var inner = ""
+        while true
+            let i = my.s.find("<", my.at) or -1
+            if i < 0
+                me.bad("<{e.name}> is never closed")
+            inner += unescape(my.s.slice(my.at, i))
+            my.at = i
+            if my.s.slice(i, i + 9) == "<![CDATA["
+                me.skip_to("]]>")
+                inner += my.s.slice(i + 9, my.at - 3)
+            else if my.s.slice(i, i + 4) == "<!--"
+                me.skip_to("-->")
+            else if my.s.slice(i, i + 2) == "<?"
+                me.skip_to("?>")
+            else if my.s.slice(i, i + 2) == "</"
+                my.at += 2
+                let n = me.word()
+                if n != e.name
+                    me.bad("<{e.name}> is closed by </{n}>")
+                me.skip_to(">")
+                e.text = if e.children.is_empty() then inner else inner.trim()
+                return e
+            else
+                e.children.add(me.element())
+        return e
+
+## Reads XML text and returns its outer element.
+func parse(source: text) -> Element
+    # an ASCII copy of the position logic works on characters
+    let r = _Reader(source)
+    r.misc()
+    let e = r.element()
+    r.misc()
+    if r.at < source.length()
+        r.bad("there is something after the end")
+    return e
+func read(file: text) -> Element = parse(_read(file))
+## The whole document with its first line.
+func document(root: Element) -> text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + root.write()

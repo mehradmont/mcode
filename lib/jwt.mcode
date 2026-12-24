@@ -1,0 +1,31 @@
+## Signed tokens (JWT) for logging in to web services
+use json
+use encoding
+use crypto
+use time
+
+func _sign(part: text, secret: text) -> text = encoding.to_base64url(crypto.hmac_bytes(bytes(secret), bytes(part)))
+## Creates a token that holds some data, valid for a number of seconds.
+func create(data: any, secret: text, valid_for: int = 86400) -> text
+    let body: {text: any} = {}
+    for k in data.keys()
+        body[k] = data[k]
+    let now = int(time.timestamp())
+    body["iat"] = now
+    body["exp"] = now + valid_for
+    let part = encoding.to_base64url(bytes('{"alg":"HS256","typ":"JWT"}')) + "." + encoding.to_base64url(bytes(json.write(body)))
+    return part + "." + _sign(part, secret)
+## Returns the data of a valid token, or none when it is wrong or too old.
+func verify(token: text, secret: text) -> any
+    let p = token.split(".")
+    if p.length() != 3 or not crypto.same(bytes(_sign(p[0] + "." + p[1], secret)), bytes(p[2]))
+        return none
+    try
+        if json.parse(text(encoding.from_base64(p[0]))).alg != "HS256"
+            return none
+        let body = json.parse(text(encoding.from_base64(p[1])))
+        if body.exp != none and float(body.exp) < time.timestamp()
+            return none
+        return body
+    catch
+        return none

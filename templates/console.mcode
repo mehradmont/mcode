@@ -1,0 +1,10 @@
+# NAME
+# Run it with F5 in Mcode Studio, or: mcode run main.mcode
+
+func greeting(name: text) -> text = "Hello, {name}!"
+
+test "greeting"
+    assert greeting("Sara") == "Hello, Sara!"
+
+let name = ask("What is your name? ")
+say greeting(name)

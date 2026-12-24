@@ -1,0 +1,69 @@
+## Runs work again and again, or at certain times
+use time
+use parallel
+
+type Job
+    name: text
+    _work: func()
+    _gap: float
+    _next: float
+    _days: [int] = []
+    _stopped = false
+    func stop()
+        my._stopped = true
+type Schedule
+    _jobs: [Job] = []
+    _stopped = false
+    ## Runs work every few seconds.
+    func every(seconds: float, work: func(), name: text = "job") -> Job
+        let j = Job(name, work, seconds, time.timestamp() + seconds)
+        my._jobs.add(j)
+        return j
+    ## Runs work every day at a time such as "08:30". days: 1 is Monday, 7 is Sunday.
+    func daily(at: text, work: func(), days: [int] = [], name: text = "job") -> Job
+        let j = Job(name, work, 0, next_time(time.now(), at, days), days)
+        j.name = name + "@" + at
+        my._jobs.add(j)
+        return j
+    ## Runs work once after some seconds.
+    func after(seconds: float, work: func(), name: text = "job") -> Job
+        let j = Job(name, work, -1, time.timestamp() + seconds)
+        my._jobs.add(j)
+        return j
+    ## Runs everything that is due and returns the seconds until the next job.
+    func step() -> float
+        let now = time.timestamp()
+        for j in my._jobs.copy()
+            if j._stopped
+                my._jobs.remove_if(x -> x._stopped)
+            else if j._next <= now
+                if j._gap > 0
+                    j._next = max(j._next + j._gap, now)
+                else if j._gap == 0
+                    j._next = next_time(time.now().add(seconds: 1), j.name.split("@")[-1], j._days)
+                else
+                    j._stopped = true
+                try
+                    j._work()
+                catch e
+                    say "error in {j.name}: {e}"
+        let ts = [j._next for j in my._jobs if not j._stopped]
+        return max((ts.min() or now + 3600) - time.timestamp(), 0)
+    ## Keeps running until 'stop' or until nothing is left to do.
+    func run()
+        while not my._stopped and not my._jobs.all(j -> j._stopped)
+            time.sleep(min(me.step(), 0.2))
+    func run_in_background()
+        parallel.background(() -> me.run())
+    func stop()
+        my._stopped = true
+## The next moment (as a timestamp) when a clock shows a time such as "08:30".
+func next_time(from: time.DateTime, at: text, days: [int] = []) -> float
+    let p = at.split(":")
+    let start = time.date(from.year, from.month, from.day, int(p[0]), int(p[1]))
+    for i in 0..8
+        let t = start.add(days: i)
+        if not t.is_before(from) and (days.is_empty() or t.weekday() in days)
+            return t.timestamp
+    return start.timestamp
+func new() -> Schedule = Schedule()

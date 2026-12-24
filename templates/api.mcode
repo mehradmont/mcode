@@ -1,0 +1,29 @@
+# NAME - a JSON web service
+# Start it and open http://localhost:8080/items
+use web
+use database
+
+type NewItem
+    name: text
+    price: float
+
+func make_app(db: database.Database) -> web.App
+    db.table("items", "id integer primary key, name text, price real")
+    let app = web.app()
+    app.get("/items", _ -> db.all("items"))
+    app.get("/items/:id") do req
+        let item = db.find("items", int(req.param("id")))
+        return if item == none then web.not_found() else web.json(item)
+    app.post("/items") do req
+        let item: NewItem = req.json()
+        return web.json(db.find("items", db.insert("items", item)), 201)
+    return app
+
+test "items can be added and read"
+    let app = make_app(database.open())
+    let made = app.handle(web.Request("POST", "/items", body: bytes('{"name": "Tea", "price": 2.5}')))
+    assert made.status == 201
+    assert "Tea" in text(app.handle(web.Request("GET", "/items")).body)
+
+let app = make_app(database.open("data.db"))
+app.run(8080)

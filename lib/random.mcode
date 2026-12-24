@@ -1,0 +1,48 @@
+## Random numbers, picks and shuffles
+
+extern func _next() -> int = "rnd_next"
+extern func _seed(n: int) = "rnd_seed"
+
+## Repeats the same 'random' numbers for the same seed.
+func seed(n: int) = _seed(n)
+## A random number from 0 up to (not including) 1.
+extern func number() -> float = "rnd_float"
+## A random whole number from low to high, both included.
+extern func int(low: int, high: int) -> int = "rnd_range"
+## A random decimal number between low and high.
+func float(low: float, high: float) -> float = low + number() * (high - low)
+## True or false; chance 0.8 gives true in 80% of the cases.
+func chance(probability: float = 0.5) -> bool = number() < probability
+## One random item of a list.
+func pick<T>(items: [T]) -> T
+    if items.is_empty()
+        fail "cannot pick from an empty list"
+    return items[int(0, items.length() - 1)]
+## Several different random items of a list.
+func sample<T>(items: [T], count: int) -> [T] = shuffle(items).take(count)
+## A copy of the list in random order.
+func shuffle<T>(items: [T]) -> [T]
+    let r = items.copy()
+    for i in r.length() - 1..1 by -1
+        r.swap(i, int(0, i))
+    return r
+## Picks an item; higher weights are picked more often.
+func weighted<T>(items: [T], weights: [float]) -> T
+    if items.length() != weights.length() or items.is_empty()
+        fail "weighted needs one weight for every item"
+    var at = number() * weights.sum()
+    for i in 0..<items.length()
+        at -= weights[i]
+        if at < 0
+            return items[i]
+    return items[-1]
+## A number around 'middle'; most are within one 'spread' (normal distribution).
+extern func normal(middle: float = 0.0, spread: float = 1.0) -> float = "rnd_normal"
+## Random letters and digits.
+func text(length: int, letters: text = "abcdefghijklmnopqrstuvwxyz0123456789") -> text
+    let cs = letters.chars()
+    return [pick(cs) for _ in 0..<length].join("")
+## A random color such as "#3fa2c8".
+func color() -> text
+    let d = "0123456789abcdef".chars()
+    return "#" + [pick(d) for _ in 0..<6].join("")

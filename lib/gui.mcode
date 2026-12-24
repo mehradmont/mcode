@@ -1,0 +1,521 @@
+## Windows programs with real windows, buttons, lists, tables and menus
+use image
+
+extern func _handler(f: func(int, int, int, int, text)) = "ui_handler"
+extern func _window(id: int, title: text, w: int, h: int, fixed: bool, shown: bool) -> ptr = "ui_window"
+extern func _show(w: ptr, on: bool) = "ui_show"
+extern func _background(w: ptr, rgb: int) = "ui_background"
+extern func _control(win: ptr, id: int, kind: int, t: text, rtl: bool) -> ptr = "ui_control"
+extern func _place(h: ptr, x: float, y: float, w: float, g: float) = "ui_place"
+extern func _set_text(h: ptr, t: text) = "ui_set_text"
+extern func _set_title(h: ptr, t: text) = "ui_set_title"
+extern func _get_text(h: ptr) -> text = "ui_get_text"
+extern func _measure(h: ptr, w: float) -> [float] = "ui_measure"
+extern func _font(h: ptr, name: text, size: float, bold: bool, italic: bool) = "ui_font"
+extern func _color(h: ptr, fg: int, bg: int) = "ui_color"
+extern func _enable(h: ptr, on: bool) = "ui_enable"
+extern func _visible(h: ptr, on: bool) = "ui_visible"
+extern func _focus(h: ptr) = "ui_focus"
+extern func _destroy(h: ptr) = "ui_destroy"
+extern func _get(h: ptr) -> int = "ui_get"
+extern func _set(h: ptr, v: int) = "ui_set"
+extern func _items(h: ptr, l: [text]) = "ui_items"
+extern func _columns(h: ptr, l: [text], w: int) = "ui_columns"
+extern func _clear_rows(h: ptr) = "ui_clear_rows"
+extern func _row(h: ptr, l: [text]) = "ui_row"
+extern func _fit_columns(h: ptr, n: int) = "ui_fit_columns"
+extern func _picture(h: ptr, p: bytes, w: int, g: int) = "ui_picture"
+extern func _redraw(h: ptr) = "ui_redraw"
+extern func _timer(w: ptr, id: int, ms: int) = "ui_timer"
+extern func _menu(w: ptr, l: [text]) = "ui_menu"
+extern func _loop() = "ui_loop"
+extern func _quit() = "ui_quit"
+extern func _call(w: ptr, f: func()) = "ui_call"
+extern func _size(w: ptr) -> [int] = "ui_size"
+extern func _message(w: ptr?, title: text, message: text, kind: int) -> bool = "ui_message_"
+extern func _file(save: bool, title: text, filter: text, name: text) -> text? = "ui_file_"
+extern func _folder(title: text) -> text? = "ui_folder_"
+extern func _pick_color(c: int) -> int = "ui_pick_color"
+
+var _next = 1
+let _all: {int: Control} = {}
+let _windows: {int: Window} = {}
+let _timers: {int: func()} = {}
+var _started = false
+
+func _on_event(id: int, event: int, a: int, b: int, t: text)
+    let w = _windows.get(id)
+    if w != none
+        w._event(event, a, b, t)
+        return
+    let c = _all.get(id)
+    if c != none
+        c._event(event, a, b, t)
+
+## A part of a window: a button, an input, a row of other parts ...
+## The functions that change something return the control, so they can be chained.
+type Control
+    _id: int
+    _kind: text
+    _h: ptr?
+    _window: Window?
+    children: [Control] = []
+    _w = 0.0
+    _height = 0.0
+    _grows = false
+    _gap = 10.0
+    _pad = 0.0
+    _hidden = false
+    _options: [text] = []
+    _click: func()? = none
+    _change: func()? = none
+    _enter: func()? = none
+    _double: func()? = none
+    _mouse: func(text, float, float)? = none
+    _key: func(text, bool)? = none
+    _pic: image.Image? = none
+
+    func _event(event: int, a: int, b: int, t: text)
+        match event
+            1 -> _run(my._click)
+            2 -> _run(my._change)
+            11 -> _run(my._double)
+            12 -> _run(my._enter)
+            7
+                let k = my._key
+                if k != none
+                    k(t, a == 1)
+            8, 9, 10
+                let m = my._mouse
+                if m != none
+                    m(if event == 8 then "move" else if event == 9 then "down" else "up", float(a), float(b))
+                if event == 10
+                    _run(my._click)
+            else -> none
+
+    ## The text of a label, button or input.
+    func text() -> text
+        let h = my._h
+        if h == none
+            return ""
+        if my._kind == "choice" or my._kind == "list"
+            return my._options.get(_get(h)) or ""
+        return _get_text(h)
+    func set_text(value) -> Control
+        let h = my._h
+        if h != none
+            _set_text(h, text(value))
+            if my._kind == "label" or my._kind == "button"
+                me._update()
+        return me
+    ## Is a checkbox or radio button on?
+    func checked() -> bool = my._h != none and _get(my._h!) != 0
+    func set_checked(on: bool) -> Control = me.set_index(if on then 1 else 0)
+    ## The position of the chosen item; -1 when nothing is chosen.
+    func index() -> int = if my._h == none then -1 else _get(my._h!)
+    func set_index(i: int) -> Control
+        if my._h != none
+            _set(my._h!, i)
+        return me
+    ## The value of a slider or progress bar, from 0 to 1.
+    func value() -> float = if my._h == none then 0.0 else _get(my._h!) / (if my._kind == "slider" then 10000 else 1000)
+    func set_value(value: float) -> Control = me.set_index(round(clamp(value, 0.0, 1.0) * (if my._kind == "slider" then 10000 else 1000)))
+    ## The items of a list or choice.
+    func items() -> [text] = my._options.copy()
+    func set_items(items: [text]) -> Control
+        my._options = items.copy()
+        _items(my._h!, items)
+        return me
+    func add_item(item: text) -> Control = me.set_items(my._options + [item])
+    ## Fills a table with rows.
+    func set_rows<T>(rows: [[T]]) -> Control
+        _clear_rows(my._h!)
+        for r in rows
+            _row(my._h!, [text(x) for x in r])
+        _fit_columns(my._h!, my._options.length())
+        return me
+    func add_row(row: [text]) -> Control
+        _row(my._h!, row)
+        return me
+
+    ## Runs work when the control is clicked.
+    func on_click(work: func()) -> Control
+        my._click = work
+        return me
+    ## Runs work when the text or choice changes.
+    func on_change(work: func()) -> Control
+        my._change = work
+        return me
+    ## Runs work when Enter is pressed in an input.
+    func on_enter(work: func()) -> Control
+        my._enter = work
+        return me
+    func on_double_click(work: func()) -> Control
+        my._double = work
+        return me
+    ## Runs work for the mouse on a canvas: (what, x, y) with what "down", "up" or "move".
+    func on_mouse(work: func(text, float, float)) -> Control
+        my._mouse = work
+        return me
+    ## Runs work for keys on a canvas: (key, is_down)
+    func on_key(work: func(text, bool)) -> Control
+        my._key = work
+        return me
+
+    ## A fixed width.
+    func width(w: float) -> Control
+        my._w = w
+        me._update()
+        return me
+    ## A fixed height.
+    func height(h: float) -> Control
+        my._height = h
+        me._update()
+        return me
+    ## Takes all the space that is left over.
+    func grow(on: bool = true) -> Control
+        my._grows = on
+        me._update()
+        return me
+    ## The space between the parts of a row or column.
+    func gap(space: float) -> Control
+        my._gap = space
+        me._update()
+        return me
+    func padding(space: float) -> Control
+        my._pad = space
+        me._update()
+        return me
+    func font(size: float, bold: bool = false, italic: bool = false, name: text = "") -> Control
+        if my._h != none
+            _font(my._h!, name, size, bold, italic)
+        me._update()
+        return me
+    ## Text color and, if wanted, background, such as "#5b4bdb" or "red".
+    func color(color: text, background: text = "") -> Control
+        if my._h != none
+            _color(my._h!, image.color_number(color), if background.is_empty() then -1 else image.color_number(background))
+        return me
+    func enable(on: bool = true) -> Control
+        if my._h != none
+            _enable(my._h!, on)
+        return me
+    func disable() -> Control = me.enable(false)
+    func hide() -> Control = me._visible_all(false)
+    func show() -> Control = me._visible_all(true)
+    func _visible_all(on: bool) -> Control
+        my._hidden = not on
+        me._apply_visible(on)
+        me._update()
+        return me
+    func _apply_visible(on: bool)
+        if my._h != none
+            _visible(my._h!, on and not my._hidden)
+        for c in my.children
+            c._apply_visible(on and not my._hidden)
+    func focus() -> Control
+        if my._h != none
+            _focus(my._h!)
+        return me
+    ## Removes everything inside a row or column.
+    func clear() -> Control
+        for c in my.children
+            c._remove()
+        my.children = []
+        me._update()
+        return me
+    func _remove()
+        for c in my.children
+            c._remove()
+        if my._h != none
+            _destroy(my._h!)
+        _all.remove(my._id)
+    ## Shows a picture on a canvas.
+    func draw(picture: image.Image) -> Control
+        my._pic = picture
+        _picture(my._h!, picture.pixels, picture.width, picture.height)
+        return me
+    ## Shows the picture again after it was changed.
+    func refresh()
+        if my._h != none
+            _redraw(my._h!)
+    func _update()
+        let w = my._window
+        if w != none
+            w._layout()
+
+    # ---- making new parts
+    func _new(kind: text, code: int, label: text) -> Control
+        let w = my._window!
+        _next += 1
+        let c = Control(_next, kind, if code == 0 then none else _control(w._h, _next, code, label, w.rtl), w)
+        _all[c._id] = c
+        my.children.add(c)
+        w._layout()
+        return c
+    func label(text: text = "") -> Control = me._new("label", 1, text)
+    ## A big, bold text.
+    func title(text: text) -> Control = me.label(text).font(24, bold: true)
+    func button(text: text, work: func()? = none) -> Control
+        let c = me._new("button", 2, text)
+        c._click = work
+        return c
+    func input(text: text = "") -> Control = me._new("input", 3, text)
+    func password(text: text = "") -> Control = me._new("input", 14, text)
+    ## A text field with many lines.
+    func text_area(text: text = "") -> Control = me._new("area", 4, "").set_text(text)
+    func checkbox(text: text, on: bool = false) -> Control = me._new("check", 5, text).set_checked(on)
+    ## One of several buttons of which only one is on.
+    func radio(text: text, on: bool = false) -> Control = me._new("check", 13, text).set_checked(on)
+    ## A field that opens to a list of choices.
+    func choice(items: [text], chosen: int = 0) -> Control = me._new("choice", 6, "").set_items(items).set_index(chosen)
+    func list(items: [text] = []) -> Control = me._new("list", 7, "").set_items(items)
+    func progress(value: float = 0.0) -> Control = me._new("progress", 8, "").set_value(value)
+    func slider(value: float = 0.0) -> Control = me._new("slider", 9, "").set_value(value)
+    ## A place for pictures and your own drawings.
+    func canvas(width: int, height: int) -> Control
+        let c = me._new("canvas", 10, "")
+        c._w = float(width)
+        c._height = float(height)
+        return c.draw(image.new(width, height))
+    ## The picture of a canvas.
+    func picture() -> image.Image = my._pic!
+    func table(columns: [text]) -> Control
+        let c = me._new("table", 11, "")
+        c._options = columns
+        _columns(c._h!, columns, 110)
+        return c
+    func line() -> Control = me._new("line", 12, "")
+    ## Empty space that pushes other parts away.
+    func space() -> Control = me._new("space", 0, "").grow()
+    ## Parts beside each other.
+    func row() -> Control = me._new("row", 0, "")
+    ## Parts below each other.
+    func column() -> Control = me._new("column", 0, "")
+
+    # ---- layout
+    func _natural(room: float) -> (float, float)
+        var w = 0.0
+        var h = 0.0
+        match my._kind
+            "row"
+                for c in my.children
+                    if not c._hidden
+                        let (a, b) = c._natural(0)
+                        w += a + (if w > 0 then my._gap else 0.0)
+                        h = max(h, b)
+            "column"
+                let inner = if room > 0 then room - 2 * my._pad else 0.0
+                for c in my.children
+                    if not c._hidden
+                        let (a, b) = c._natural(inner)
+                        w = max(w, a)
+                        h += b + (if h > 0 then my._gap else 0.0)
+            "label", "button", "check"
+                let m = _measure(my._h!, if my._kind == "label" then room else 0)
+                w = m[0] + (if my._kind == "button" then 34 else if my._kind == "check" then 24 else 0)
+                h = if my._kind == "button" then max(m[1] + 14, 32) else if my._kind == "check" then max(m[1], 22) else m[1]
+            "input", "choice"
+                w = 160
+                h = 28
+            "area", "list"
+                w = 220
+                h = 110
+            "table"
+                w = 300
+                h = 160
+            "progress"
+                w = 160
+                h = 12
+            "slider"
+                w = 160
+                h = 30
+            "line"
+                w = 10
+                h = 2
+            else -> none
+        if my._kind == "row" or my._kind == "column"
+            w += 2 * my._pad
+            h += 2 * my._pad
+        return (if my._w > 0 then my._w else w, if my._height > 0 then my._height else h)
+    func _stretches() -> bool = my._w == 0 and my._kind not in ["button", "check", "canvas", "space"]
+    func _wants(across: bool) -> bool = my._grows or (if across then my._w == 0 and my._kind in ["input", "area", "list", "table", "progress", "slider"] else my._height == 0 and my._kind in ["area", "list", "table"]) or my._kind in ["row", "column"] and my.children.any(c -> not c._hidden and c._wants(across) and (across or c._kind != "space"))
+    func _put(x: float, y: float, w: float, h: float)
+        let shown = my.children.filter(c -> not c._hidden)
+        if my._kind == "column"
+            let inner = w - 2 * my._pad
+            let sizes = shown.map(c -> c._natural(inner))
+            let used = sizes.map(s -> s.1).sum() + my._gap * max(shown.length() - 1, 0) + 2 * my._pad
+            let hungry = shown.count(c -> c._wants(false))
+            let extra = if hungry > 0 then max(h - used, 0.0) / hungry else 0.0
+            var at = y + my._pad
+            for i, c in shown
+                let ch = sizes[i].1 + (if c._wants(false) then extra else 0)
+                c._put(x + my._pad, at, if c._stretches() then inner else min(sizes[i].0, inner), ch)
+                at += ch + my._gap
+        else if my._kind == "row"
+            let sizes = shown.map(c -> c._natural(0))
+            let used = sizes.map(s -> s.0).sum() + my._gap * max(shown.length() - 1, 0) + 2 * my._pad
+            let hungry = shown.count(c -> c._wants(true))
+            let free = w - used
+            let extra = if hungry > 0 then free / hungry else 0.0
+            var at = x + my._pad
+            let inner = h - 2 * my._pad
+            for i, c in shown
+                let cw = max(sizes[i].0 + (if c._wants(true) then extra else 0), 10.0)
+                let ch = if c._kind in ["row", "column", "area", "list", "table"] or c._grows then inner else min(sizes[i].1, inner)
+                c._put(at, y + my._pad + (inner - ch) / 2, cw, ch)
+                at += cw + my._gap
+        else if my._h != none
+            let win = my._window!
+            _place(my._h!, if win.rtl then win._wide - x - w else x, y, w, h)
+            if my._kind == "table"
+                _fit_columns(my._h!, my._options.length())
+
+func _run(work: func()?)
+    if work != none
+        work()
+
+type Window
+    _id: int
+    _h: ptr
+    ## The column that holds everything.
+    body: Control
+    ## Right to left, for Persian and Arabic.
+    rtl = false
+    _ready = false
+    _wide = 0.0
+    _tall = 0.0
+    _closing: (() -> bool)? = none
+    _menus: [text] = []
+    _actions: [func()?] = []
+    _keys: func(text, bool)? = none
+    _resized: func(int, int)? = none
+
+    func _event(event: int, a: int, b: int, t: text)
+        match event
+            3
+                let c = my._closing
+                if c == none or c()
+                    me.close()
+            4
+                my._wide = float(a)
+                my._tall = float(b)
+                me._layout()
+                let r = my._resized
+                if r != none
+                    r(a, b)
+            5
+                let f = _timers.get(a)
+                if f != none
+                    f()
+            6
+                let f = my._actions.get(a - 1)
+                if f != none
+                    _run(f)
+            7
+                let k = my._keys
+                if k != none
+                    k(t, a == 1)
+            else -> none
+    func _layout()
+        if my._ready and my._wide > 0
+            my.body._put(0, 0, my._wide, my._tall)
+
+    func label(text: text = "") -> Control = my.body.label(text)
+    func title(text: text) -> Control = my.body.title(text)
+    func button(text: text, work: func()? = none) -> Control = my.body.button(text, work)
+    func input(text: text = "") -> Control = my.body.input(text)
+    func password(text: text = "") -> Control = my.body.password(text)
+    func text_area(text: text = "") -> Control = my.body.text_area(text)
+    func checkbox(text: text, on: bool = false) -> Control = my.body.checkbox(text, on)
+    func radio(text: text, on: bool = false) -> Control = my.body.radio(text, on)
+    func choice(items: [text], chosen: int = 0) -> Control = my.body.choice(items, chosen)
+    func list(items: [text] = []) -> Control = my.body.list(items)
+    func progress(value: float = 0.0) -> Control = my.body.progress(value)
+    func slider(value: float = 0.0) -> Control = my.body.slider(value)
+    func canvas(width: int, height: int) -> Control = my.body.canvas(width, height)
+    func table(columns: [text]) -> Control = my.body.table(columns)
+    func line() -> Control = my.body.line()
+    func space() -> Control = my.body.space()
+    func row() -> Control = my.body.row()
+    func column() -> Control = my.body.column()
+
+    ## Changes the text at the top of the window.
+    func set_title(title: text) = _set_title(my._h, title)
+    func background(color: text) = _background(my._h, image.color_number(color))
+    ## Adds a menu: win.menu("File", [("Open", open_file), ("Quit", () -> win.close())]). The name "-" makes a line.
+    func menu(title: text, items: [(text, func())])
+        my._menus.add(title)
+        my._actions.add(none)
+        for (name, work) in items
+            my._menus.add("\t" + name)
+            my._actions.add(work)
+        _menu(my._h, my._menus)
+    ## Asks before closing: return false to stay open.
+    func on_close(check: () -> bool)
+        my._closing = check
+    func on_key(work: func(text, bool))
+        my._keys = work
+    func on_resize(work: func(int, int))
+        my._resized = work
+    ## Runs work again and again; 0 seconds stops it.
+    func every(seconds: float, work: func()) -> int
+        _next += 1
+        _timers[_next] = work
+        _timer(my._h, _next, max(round(seconds * 1000), 1))
+        return _next
+    func stop_timer(id: int)
+        _timers.remove(id)
+        _timer(my._h, id, 0)
+    ## Runs work in the window's own thread. Use this from background tasks.
+    func update(work: func()) = _call(my._h, work)
+    func size() -> (int, int)
+        let s = _size(my._h)
+        return (s[0], s[1])
+    func show()
+        my._ready = true
+        let s = _size(my._h)
+        my._wide = float(s[0])
+        my._tall = float(s[1])
+        me._layout()
+        _show(my._h, true)
+    func close()
+        _windows.remove(my._id)
+        _destroy(my._h)
+        if _windows.is_empty()
+            _quit()
+    ## Shows the window and waits until it is closed.
+    func run()
+        me.show()
+        _loop()
+
+## Creates a window: let w = gui.window("Hello", 400, 300)
+func window(title: text, width: int = 480, height: int = 360, fixed: bool = false, rtl: bool = false) -> Window
+    if not _started
+        _started = true
+        _handler(_on_event)
+    _next += 1
+    let id = _next
+    let h = _window(id, title, width, height, fixed, false)
+    let w = Window(id, h, Control(0, "column", none, none), rtl)
+    w.body._window = w
+    w.body._pad = 16
+    _windows[id] = w
+    return w
+
+## Shows a message and waits for OK.
+func message(message, title: text = "Message")
+    _message(none, title, text(message), 0)
+func error(message, title: text = "Error")
+    _message(none, title, text(message), 2)
+## Asks a question with Yes and No.
+func confirm(question: text, title: text = "Question") -> bool = _message(none, title, question, 1)
+## Lets the user choose a file; none when cancelled. filter: "Pictures|*.png;*.jpg"
+func open_file(title: text = "Open", filter: text = "All files|*.*") -> text? = _file(false, title, filter, "")
+func save_file(title: text = "Save", filter: text = "All files|*.*", name: text = "") -> text? = _file(true, title, filter, name)
+func choose_folder(title: text = "Choose a folder") -> text? = _folder(title)
+## Lets the user choose a color; none when cancelled.
+func choose_color(start: text = "#5b4bdb") -> text?
+    let c = _pick_color(image.color_number(start))
+    return if c < 0 then none else "#{c:06x}"

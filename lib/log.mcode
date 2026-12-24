@@ -1,0 +1,34 @@
+## Messages with time and importance, on screen and in a file
+use time
+use files
+use parallel
+
+choice Level = Debug, Info, Warning, Error
+
+var _level = Info
+var _file = ""
+var _screen = true
+let _lock = parallel.lock()
+
+## Shows only messages of at least this level.
+func set_level(level: Level)
+    _level = level
+## Also writes the messages to a file.
+func to_file(file: text, screen: bool = true)
+    _file = file
+    _screen = screen
+func _put(level: Level, message: text, color: text)
+    if int(level) < int(_level)
+        return
+    let t = time.now().format("yyyy-MM-dd HH:mm:ss")
+    let name = text(level).upper().pad_right(7)
+    _lock.use() do
+        if _screen
+            say if _tty() then "\e[90m{t}\e[0m \e[{color}m{name}\e[0m {message}" else "{t} {name} {message}"
+        if not _file.is_empty()
+            files.append(_file, "{t} {name} {message}\n")
+extern func _tty() -> bool = "con_is_terminal"
+func debug(message) = _put(Debug, text(message), "90")
+func info(message) = _put(Info, text(message), "96")
+func warning(message) = _put(Warning, text(message), "93")
+func error(message) = _put(Error, text(message), "91")

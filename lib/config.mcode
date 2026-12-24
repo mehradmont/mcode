@@ -1,0 +1,156 @@
+## Settings files: INI, TOML and .env
+use files
+
+## Reads the text of an INI or TOML file into nested maps.
+func parse(source: text) -> {text: any}
+    let root: {text: any} = {}
+    var here = root
+    let ls = source.replace("\r\n", "\n").split("\n")
+    var i = 0
+    while i < ls.length()
+        let number = i + 1
+        var l = ls[i].trim()
+        i += 1
+        if l.is_empty() or l[0] == "#" or l[0] == ";"
+            continue
+        if l[0] == "["
+            let many = l.starts_with("[[")
+            let end = l.index_of(if many then "]]" else "]")
+            if end < 0
+                fail error("line {number}: ']' is missing", kind: "config")
+            here = root
+            let names = _split(l.slice(if many then 2 else 1, end), ".").map(x -> _bare(x))
+            for j, n in names
+                let old: any = here.get(n)
+                if many and j == names.length() - 1
+                    let m: {text: any} = {}
+                    if old == none
+                        let first: [any] = [m]
+                        here[n] = first
+                    else
+                        old.add(m)
+                    here = m
+                else
+                    if old == none
+                        let m: {text: any} = {}
+                        here[n] = m
+                        here = m
+                    else if old is list
+                        here = old[-1]
+                    else
+                        here = old
+            continue
+        let eq = l.index_of("=")
+        if eq < 0
+            fail error("line {number}: expected name = value", kind: "config")
+        var v = _uncomment(l.slice(eq + 1)).trim()
+        # lists may go on over several lines
+        while v.starts_with("[") and _open(v) and i < ls.length()
+            v += " " + _uncomment(ls[i]).trim()
+            i += 1
+        here[_bare(l.slice(0, eq))] = _value(v)
+    return root
+func _open(v: text) -> bool
+    var d = 0
+    var q = ""
+    for c in v
+        if not q.is_empty()
+            if c == q
+                q = ""
+        else if c == "\"" or c == "'"
+            q = c
+        else if c == "["
+            d += 1
+        else if c == "]"
+            d -= 1
+    return d > 0
+func _uncomment(v: text) -> text
+    var q = ""
+    for i, c in v
+        if not q.is_empty()
+            if c == q
+                q = ""
+        else if c == "\"" or c == "'"
+            q = c
+        else if c == "#" or (c == ";" and i > 0 and v[i - 1] == " ")
+            return v.slice(0, i)
+    return v
+func _bare(n: text) -> text
+    let t = n.trim()
+    return if t.length() > 1 and (t[0] == "\"" or t[0] == "'") and t[-1] == t[0] then t.slice(1, -1) else t
+func _split(v: text, sep: text) -> [text]
+    let out: [text] = []
+    var cur = ""
+    var q = ""
+    var d = 0
+    for c in v
+        if not q.is_empty()
+            if c == q
+                q = ""
+            cur += c
+        else if c == "\"" or c == "'"
+            q = c
+            cur += c
+        else if c == sep and d == 0
+            out.add(cur)
+            cur = ""
+        else
+            if c in "[\{"
+                d += 1
+            if c in "]\}"
+                d -= 1
+            cur += c
+    if not cur.is_blank() or not out.is_empty() and sep == "."
+        out.add(cur)
+    return out
+func _value(v: text) -> any
+    if v == "true" or v == "yes" or v == "on"
+        return true
+    if v == "false" or v == "no" or v == "off"
+        return false
+    if v.length() > 1 and v[0] == v[-1] and (v[0] == "\"" or v[0] == "'")
+        let s = v.slice(1, -1)
+        return if v[0] == "'" then s else s.replace("\\\\", "\0").replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\0", "\\")
+    if v.starts_with("[") and v.ends_with("]")
+        let l: [any] = [_value(x.trim()) for x in _split(v.slice(1, -1), ",") if not x.is_blank()]
+        return l
+    if v.starts_with("\{") and v.ends_with("}")
+        let m: {text: any} = {}
+        for x in _split(v.slice(1, -1), ",")
+            m[_bare(x.before("="))] = _value(x.after("=").trim())
+        return m
+    let n = v.replace("_", "")
+    let i = n.to_int()
+    if i != none and (n.length() < 2 or n[0] != "0")
+        return i
+    let f = n.to_float()
+    if f != none and n[0] != "0" or f != none and n.starts_with("0.")
+        return f
+    return v
+func read(file: text) -> {text: any} = parse(files.read(file))
+## Turns nested maps into the text of a settings file.
+func write(values: {text: any}, section: text = "") -> text
+    var out = ""
+    for k, v in values
+        if not (v is map)
+            out += "{k} = {_show(v)}\n"
+    for k, v in values
+        if v is map
+            let name = if section.is_empty() then k else section + "." + k
+            out += "\n[{name}]\n" + write(v, name)
+    return out
+func _show(v: any) -> text
+    if v is text
+        return "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t") + "\""
+    if v is list
+        return "[" + [_show(x) for x in v].join(", ") + "]"
+    return text(v)
+func save(file: text, values: {text: any}) = files.write(file, write(values))
+extern func _set_env(k: text, v: text) = "sys_set_env"
+## Reads a .env file, stores its values as environment variables and returns them.
+func load_env(file: text = ".env") -> {text: text}
+    let out: {text: text} = {}
+    for k, v in parse(files.read(file).replace("export ", ""))
+        out[k] = if v == none then "" else text(v)
+        _set_env(k, out[k])
+    return out

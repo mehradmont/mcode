@@ -1,0 +1,98 @@
+# image, persian, compress, zip, qr, diff
+use image
+use persian
+use compress
+use zip
+use qr
+use diff
+use files
+use path
+use random
+use system
+use registry
+use clipboard
+use pdf
+
+test "persian"
+    assert persian.words(0) == "صفر" and persian.words(123) == "صد و بیست و سه" and persian.words(1403) == "هزار و چهارصد و سه" and persian.words(2000000) == "دو میلیون"
+    assert persian.digits(1403) == "۱۴۰۳" and persian.english_digits("۱۲٣") == "123" and persian.number(1234567) == "۱٬۲۳۴٬۵۶۷"
+    assert persian.clean("علي  كتاب ") == "علی کتاب"
+    assert persian.join_letters("سلام") == "\u{feb3}\u{fefc}\u{fee1}" and persian.visual("سلام") == "\u{fee1}\u{fefc}\u{feb3}"
+    assert persian.visual("abc") == "abc" and persian.visual("سال 1403 (خوب)").contains("1403") and persian.visual("سال 1403 (خوب)")[0] == "("
+    assert persian.visual("نسخه 1.05 است").contains("1.05") and persian.visual("ساعت 12:30").contains("12:30")
+
+test "image"
+    let i = image.new(100, 80, "white")
+    i.rect(10, 10, 20, 20, "#ff0000")
+    i.circle(60, 40, 15, "blue")
+    i.line(0, 79, 99, 0, "black", thickness: 2)
+    assert i.get(15, 15) == "#ff0000" and i.get(60, 40) == "#1e88e5" and i.get(0, 0) == "#ffffff"
+    i.polygon([(80, 60), (95, 60), (95, 75)], "green")
+    assert i.get(93, 64) == "#43a047" and i.get(82, 73) == "#ffffff"
+    i.round_rect(35, 60, 30, 15, 5, "orange")
+    i.rect(0, 0, 4, 4, "#000000", opacity: 0.5)
+    assert i.get(1, 1) in ["#7f7f7f", "#808080"]
+    i.text("سلام", 50, 2, 16, "black", align: "center")
+    i.gradient(0, 40, 10, 10, "black", "white")
+    let p = image.decode(i.to_png())
+    assert p.pixels == i.pixels and p.width == 100
+    let j = image.decode(i.to_jpg(95))
+    assert j.width == 100 and j.height == 80
+    let f = path.join(files.temp(), "mcode-i.png")
+    i.save(f)
+    assert image.open(f).pixels == i.pixels
+    files.delete(f)
+    assert i.resize(50).height == 40 and i.crop(10, 10, 5, 5).get(0, 0) == "#ff0000" and i.turn_right().width == 80
+    assert i.mirror().get(84, 15) == "#ff0000" and i.invert().get(15, 15) == "#00ffff" and i.gray().get(15, 15) == "#4c4c4c"
+    let t = image.new(40, 40, "")
+    t.draw(image.new(10, 10, "red"), 15, 15, angle: 45)
+    assert t.get(20, 20) == "#e53935" and t.pixels[3] == 0
+    assert i.blur(2).width == 100
+
+test "compress and zip"
+    let b = bytes("hello hello hello hello سلام " * 50)
+    assert compress.gunzip(compress.gzip(b)) == b and compress.unzlib(compress.zlib(b)) == b and compress.gzip(b).length() < b.length() // 5
+    let r = bytes([random.int(0, 255) for _ in 1..5000])
+    assert compress.gunzip(compress.gzip(r)) == r and compress.gunzip(compress.gzip(bytes())) == bytes()
+    let d = path.join(files.temp(), "mcode-zip")
+    files.create_folder(path.join(d, "in", "sub"))
+    files.write(path.join(d, "in", "a.txt"), "A" * 1000)
+    files.write(path.join(d, "in", "sub", "ب.txt"), "B")
+    let z = path.join(d, "x.zip")
+    zip.create(z, [path.join(d, "in")])
+    let a = zip.open(z)
+    assert a.names() == ["in/a.txt", "in/sub/ب.txt"] and a.read("in/a.txt") == "A" * 1000 and files.size(z) < 600
+    zip.extract(z, path.join(d, "out"))
+    assert files.read(path.join(d, "out", "in/sub", "ب.txt")) == "B"
+    var why = ""
+    try
+        zip.open_bytes(zip.new().add("../evil.txt", "x").to_bytes()).extract(d)
+    catch e
+        why = e.message
+    assert why == "the archive holds the unsafe name '../evil.txt'"
+    files.delete(d)
+
+test "qr and diff"
+    let q = qr.create("https://example.com")
+    assert q.size == 25 and q.at(0, 0) and not q.at(7, 0) and q.to_image(4).width == 33 * 4 and "<path" in q.to_svg() and qr.create("x" * 500).size == 85
+    let d = diff.lines("a\nb\nc", "a\nx\nc\nd")
+    assert d.map(l -> l.mark).join("") == " -+ +" and diff.distance("kitten", "sitting") == 3 and diff.closest("helo", ["world", "hello"]) == "hello"
+    assert diff.closest("zzz", ["world"]) == none
+
+test "pdf"
+    let d = pdf.new(rtl: true, footer: "#")
+    d.title("گزارش")
+    d.text("متن فارسی with English 1.5 " * 40).heading("جدول").table([["a", "b"], ["1", "2"]]).bullets(["x", "y"]).line()
+    d.image(image.new(50, 40, "red"))
+    for i in 1..60
+        d.text("line {i}")
+    let b = d.to_bytes()
+    assert d.page_count() == 3 and b.slice(0, 5) == bytes("%PDF-") and b.length() < 90000 and d.wrap("a b c", 5).length() == 3
+
+test "windows only"
+    if system.is_windows()
+        registry.set("HKCU\\Software\\McodeTest\\Sub", "n", 5)
+        registry.set("HKCU\\Software\\McodeTest\\Sub", "t", "سلام")
+        assert registry.get("HKCU\\Software\\McodeTest\\Sub", "n") == 5 and registry.get("HKCU\\Software\\McodeTest\\Sub", "t") == "سلام"
+        assert registry.folders("HKCU\\Software\\McodeTest") == ["Sub"] and registry.get("HKCU\\Software\\McodeTest", "zz") == none
+        assert registry.delete_all("HKCU\\Software\\McodeTest") and registry.folders("HKCU\\Software\\McodeTest") == []

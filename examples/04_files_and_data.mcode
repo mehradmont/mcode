@@ -1,0 +1,41 @@
+# Reads a table of sales, groups it, and makes a chart and a PDF report.
+use table
+use stats
+use chart
+use pdf
+use files
+use system
+
+let source = """
+    month,product,amount,price
+    1,Tea,30,4.5
+    1,Coffee,42,6.0
+    2,Tea,25,4.5
+    2,Coffee,51,6.2
+    3,Tea,38,4.7
+    3,Coffee,47,6.2
+    4,Tea,44,4.7
+    4,Coffee,60,6.5
+    """
+let sales = table.parse_csv(source).with("income", r -> float(r.amount) * float(r.price))
+say sales
+say ""
+let by_product = sales.group("product", {"income": "sum", "amount": "sum"}).sort("income", down: true)
+say by_product
+say ""
+say "Income per sale:"
+say stats.describe(sales.numbers("income"))
+
+# a picture that opens in every browser
+let tea = sales.filter(r -> r.product == "Tea").numbers("income")
+let coffee = sales.filter(r -> r.product == "Coffee").numbers("income")
+chart.new("Income by month", ["Jan", "Feb", "Mar", "Apr"]).bars("Tea", tea).line("Coffee", coffee).save("sales.svg")
+
+# a report for printing
+let report = pdf.new(footer: "page #")
+report.title("Sales report")
+report.text("Total income: {sales.numbers("income").sum():,.2}. The best product is {by_product.texts("product")[0]}.")
+report.heading("All sales")
+report.table([sales.columns] + [[text(c) for c in r] for r in sales.rows])
+report.save("sales.pdf")
+say "\nwrote sales.svg and sales.pdf in {system.current_folder()}"

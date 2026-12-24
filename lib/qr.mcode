@@ -1,0 +1,245 @@
+## QR codes as pictures, SVG or text
+use image
+
+# for each version 1-40 at level M: error words per block, blocks in group 1, data words, blocks in group 2
+let _blocks = [(10, 1, 16, 0), (16, 1, 28, 0), (26, 1, 44, 0), (18, 2, 32, 0), (24, 2, 43, 0), (16, 4, 27, 0), (18, 4, 31, 0), (22, 2, 38, 2), (22, 3, 36, 2), (26, 4, 43, 1), (30, 1, 50, 4), (22, 6, 36, 2), (22, 8, 37, 1), (24, 4, 40, 5), (24, 5, 41, 5), (28, 7, 45, 3), (28, 10, 46, 1), (26, 9, 43, 4), (26, 3, 44, 11), (26, 3, 41, 13), (26, 17, 42, 0), (28, 17, 46, 0), (28, 4, 47, 14), (28, 6, 45, 14), (28, 8, 47, 13), (28, 19, 46, 4), (28, 22, 45, 3), (28, 3, 45, 23), (28, 21, 45, 7), (28, 19, 47, 10), (28, 2, 46, 29), (28, 10, 46, 23), (28, 14, 46, 21), (28, 14, 46, 23), (28, 12, 47, 26), (28, 6, 47, 34), (28, 29, 46, 14), (28, 13, 46, 32), (28, 40, 47, 7), (28, 18, 47, 31)]
+var _exp: [int] = []
+var _log: [int] = []
+func _tables()
+    if not _exp.is_empty()
+        return
+    let ex = list_of(512, 0)
+    let lg = list_of(256, 0)
+    var x = 1
+    for i in 0..254
+        ex[i] = x
+        ex[i + 255] = x
+        lg[x] = i
+        x = x << 1
+        if x > 255
+            x = x ^ 0x11d
+    _log = lg
+    _exp = ex
+func _mul(a: int, b: int) -> int = if a == 0 or b == 0 then 0 else _exp[_log[a] + _log[b]]
+func _error_words(data: [int], n: int) -> [int]
+    var g = [1]
+    for i in 0..<n
+        let h = list_of(g.length() + 1, 0)
+        for j, c in g
+            h[j] = h[j] ^ c
+            h[j + 1] = h[j + 1] ^ _mul(c, _exp[i])
+        g = h
+    let r = data + list_of(n, 0)
+    for i in 0..<data.length()
+        let k = r[i]
+        if k != 0
+            for j, c in g
+                r[i + j] = r[i + j] ^ _mul(c, k)
+    return r.drop(data.length())
+
+type Code
+    size: int
+    _on: [bool]
+    ## Is the square at this place dark?
+    func at(x: int, y: int) -> bool = my._on[y * my.size + x]
+    func to_image(scale: int = 8, border: int = 4, color: text = "black", background: text = "white") -> image.Image
+        let n = (my.size + border * 2) * scale
+        let i = image.new(n, n, background)
+        for y in 0..<my.size
+            for x in 0..<my.size
+                if me.at(x, y)
+                    i.rect((x + border) * scale, (y + border) * scale, scale, scale, color)
+        return i
+    func to_svg(border: int = 4, color: text = "#000") -> text
+        let n = my.size + border * 2
+        var d = ""
+        for y in 0..<my.size
+            for x in 0..<my.size
+                if me.at(x, y)
+                    d += "M{x + border} {y + border}h1v1h-1z"
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {n} {n}\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path d=\"{d}\" fill=\"{color}\"/></svg>"
+    ## The code drawn with characters for the terminal.
+    func to_text() -> text
+        let out: [text] = []
+        for y in 0..<(my.size + 4) by 2
+            var l = ""
+            for x in 0..<my.size + 4
+                let a = me._dark(x - 2, y - 2)
+                let b = me._dark(x - 2, y - 1)
+                l += if a and b then " " else if a then "▄" else if b then "▀" else "█"
+            out.add(l)
+        return out.join("\n")
+    func _dark(x: int, y: int) -> bool = x >= 0 and y >= 0 and x < my.size and y < my.size and me.at(x, y)
+
+## Creates a QR code for a text or web address.
+func create(content: text) -> Code
+    _tables()
+    let data = bytes(content)
+    var v = 0
+    for i, b in _blocks.indexed()
+        let room = b.1 * b.2 + b.3 * (b.2 + 1)
+        if data.length() + (if i < 9 then 2 else 3) <= room
+            v = i + 1
+            break
+    if v == 0
+        fail error("this text is too long for a QR code", kind: "value")
+    let (ec, n1, d1, n2) = _blocks[v - 1]
+    let room = n1 * d1 + n2 * (d1 + 1)
+    # the data as bits
+    let bits: [int] = []
+    func put(value: int, n: int)
+        for i in n - 1..0 by -1
+            bits.add(value >> i & 1)
+    put(4, 4)
+    put(data.length(), if v < 10 then 8 else 16)
+    for b in data
+        put(b, 8)
+    put(0, min(4, room * 8 - bits.length()))
+    while bits.length() % 8 != 0
+        bits.add(0)
+    let words = [bits.slice(i, i + 8).reduce(0, (a, b) -> a * 2 + b) for i in range(0, bits.length(), 8)]
+    var pad = 0xec
+    while words.length() < room
+        words.add(pad)
+        pad = pad ^ 0xfd
+    # blocks with their error correction, mixed together
+    let blocks: [[int]] = []
+    let errors: [[int]] = []
+    var at = 0
+    for i in 0..<n1 + n2
+        let n = if i < n1 then d1 else d1 + 1
+        blocks.add(words.slice(at, at + n))
+        errors.add(_error_words(blocks[-1], ec))
+        at += n
+    let all: [int] = []
+    for i in 0..d1
+        for b in blocks
+            if i < b.length()
+                all.add(b[i])
+    for i in 0..<ec
+        for b in errors
+            all.add(b[i])
+    # the fixed patterns
+    let n = v * 4 + 17
+    let on = list_of(n * n, false)
+    let used = list_of(n * n, false)
+    func set(x: int, y: int, dark: bool)
+        on[y * n + x] = dark
+        used[y * n + x] = true
+    for i in 0..<n
+        set(i, 6, i % 2 == 0)
+        set(6, i, i % 2 == 0)
+    for (cx, cy) in [(3, 3), (n - 4, 3), (3, n - 4)]
+        for dy in -4..4
+            for dx in -4..4
+                let x = cx + dx
+                let y = cy + dy
+                if x >= 0 and y >= 0 and x < n and y < n
+                    let d = max(abs(dx), abs(dy))
+                    set(x, y, d != 2 and d != 4)
+    if v > 1
+        let k = v // 7 + 2
+        let step = if v == 32 then 26 else (v * 4 + k * 2 + 1) // (k * 2 - 2) * 2
+        let ps = [6]
+        for i in k - 2..0 by -1
+            ps.add(n - 7 - i * step)
+        for i, a in ps
+            for j, b in ps
+                if not (i == 0 and j == 0 or i == 0 and j == k - 1 or i == k - 1 and j == 0)
+                    for dy in -2..2
+                        for dx in -2..2
+                            set(a + dx, b + dy, max(abs(dx), abs(dy)) != 1)
+    func format(mask: int)
+        let d = mask
+        var r = d
+        repeat 10
+            r = r << 1 ^ (r >> 9) * 0x537
+        let f = (d << 10 | r) ^ 0x5412
+        for i in 0..5
+            set(8, i, f >> i & 1 == 1)
+        set(8, 7, f >> 6 & 1 == 1)
+        set(8, 8, f >> 7 & 1 == 1)
+        set(7, 8, f >> 8 & 1 == 1)
+        for i in 9..14
+            set(14 - i, 8, f >> i & 1 == 1)
+        for i in 0..7
+            set(n - 1 - i, 8, f >> i & 1 == 1)
+        for i in 8..14
+            set(8, n - 15 + i, f >> i & 1 == 1)
+        set(8, n - 8, true)
+    format(0)
+    if v >= 7
+        var r = v
+        repeat 12
+            r = r << 1 ^ (r >> 11) * 0x1f25
+        let f = v << 12 | r
+        for i in 0..17
+            set(n - 11 + i % 3, i // 3, f >> i & 1 == 1)
+            set(i // 3, n - 11 + i % 3, f >> i & 1 == 1)
+    # the data in its zigzag path
+    var k = 0
+    var x = n - 1
+    var up = true
+    while x > 0
+        if x == 6
+            x -= 1
+        for i in 0..<n
+            let y = if up then n - 1 - i else i
+            for c in [x, x - 1]
+                if not used[y * n + c]
+                    on[y * n + c] = k < all.length() * 8 and all[k // 8] >> (7 - k % 8) & 1 == 1
+                    k += 1
+        up = not up
+        x -= 2
+    func flip(mask: int)
+        for y in 0..<n
+            for x in 0..<n
+                if not used[y * n + x]
+                    let t = match mask
+                        0 -> (x + y) % 2
+                        1 -> y % 2
+                        2 -> x % 3
+                        3 -> (x + y) % 3
+                        4 -> (x // 3 + y // 2) % 2
+                        5 -> x * y % 2 + x * y % 3
+                        6 -> (x * y % 2 + x * y % 3) % 2
+                        else -> ((x + y) % 2 + x * y % 3) % 2
+                    if t == 0
+                        on[y * n + x] = not on[y * n + x]
+    func badness() -> int
+        var s = 0
+        for way in [0, 1]
+            for a in 0..<n
+                var run = 0
+                var last = false
+                for b in 0..<n
+                    let q = if way == 0 then on[a * n + b] else on[b * n + a]
+                    if b > 0 and q == last
+                        run += 1
+                        if run == 5
+                            s += 3
+                        else if run > 5
+                            s += 1
+                    else
+                        run = 1
+                    last = q
+        for y in 0..<n - 1
+            for x in 0..<n - 1
+                let q = on[y * n + x]
+                if q == on[y * n + x + 1] and q == on[y * n + n + x] and q == on[y * n + n + x + 1]
+                    s += 3
+        let dark = on.count(q -> q)
+        return s + abs(dark * 20 - n * n * 10) // (n * n) * 10
+    var best = 0
+    var low = 1000000000
+    for m in 0..7
+        format(m)
+        flip(m)
+        let s = badness()
+        flip(m)
+        if s < low
+            low = s
+            best = m
+    format(best)
+    flip(best)
+    return Code(n, on)

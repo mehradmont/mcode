@@ -1,0 +1,83 @@
+## Statistics: averages, spread, correlation, regression
+
+func _need(xs: [float], n: int = 1)
+    if xs.length() < n
+        fail error("this needs at least {n} number(s)", kind: "value")
+func mean(xs: [float]) -> float
+    _need(xs)
+    return xs.sum() / xs.length()
+func median(xs: [float]) -> float = quantile(xs, 0.5)
+## The value below which a part of the data lies: quantile(xs, 0.25)
+func quantile(xs: [float], part: float) -> float
+    _need(xs)
+    let s = xs.sort()
+    let at = part * (s.length() - 1)
+    let i = floor(at)
+    return if i + 1 >= s.length() then s[-1] else s[i] + (s[i + 1] - s[i]) * (at - i)
+## The value that occurs most often.
+func mode<T>(xs: [T]) -> T
+    let n: {T: int} = {}
+    for x in xs
+        n[x] = n.get_or(x, 0) + 1
+    let best = n.pairs().max_by(p -> p.1)
+    if best == none
+        fail error("this needs at least 1 value", kind: "value")
+    return best.0
+func variance(xs: [float], whole: bool = false) -> float
+    _need(xs, 2)
+    let m = mean(xs)
+    return xs.map(x -> (x - m) ** 2).sum() / (if whole then xs.length() else xs.length() - 1)
+## The standard deviation: how far values usually are from the average.
+func deviation(xs: [float], whole: bool = false) -> float = variance(xs, whole) ** 0.5
+func spread(xs: [float]) -> float = (xs.max() or 0) - (xs.min() or 0)
+func covariance(xs: [float], ys: [float]) -> float
+    _need(xs, 2)
+    let a = mean(xs)
+    let b = mean(ys)
+    return xs.zip(ys).map(p -> (p.0 - a) * (p.1 - b)).sum() / (xs.length() - 1)
+## From -1 (opposite) to 1 (together); 0 means unrelated.
+func correlation(xs: [float], ys: [float]) -> float = covariance(xs, ys) / (deviation(xs) * deviation(ys))
+func geometric_mean(xs: [float]) -> float
+    _need(xs)
+    return _exp(xs.map(x -> _ln(x)).sum() / xs.length())
+extern func _exp(x: float) -> float = "exp"
+extern func _ln(x: float) -> float = "log"
+extern func _erf(x: float) -> float = "erf"
+## How many deviations each value is from the average.
+func z_scores(xs: [float]) -> [float]
+    let m = mean(xs)
+    let d = deviation(xs)
+    return xs.map(x -> (x - m) / d)
+## The average of the last n values at every position.
+func moving_average(xs: [float], n: int) -> [float]
+    let out: [float] = []
+    var s = 0.0
+    for i, x in xs
+        s += x
+        if i >= n
+            s -= xs[i - n]
+        out.add(s / min(i + 1, n))
+    return out
+## A straight line through points.
+type Line
+    slope: float
+    start: float
+    ## How well the line fits, from 0 to 1.
+    fit: float
+    func at(x: float) -> float = my.start + my.slope * x
+func line(xs: [float], ys: [float]) -> Line
+    let k = covariance(xs, ys) / variance(xs)
+    return Line(k, mean(ys) - k * mean(xs), correlation(xs, ys) ** 2)
+## Counts values in equal steps: pairs of the start of a step and its count.
+func histogram(xs: [float], steps: int = 10) -> [(float, int)]
+    _need(xs)
+    let lo = xs.min() or 0.0
+    let w = max(((xs.max() or 0.0) - lo) / steps, 1e-300)
+    let n = list_of(steps, 0)
+    for x in xs
+        n[min(int((x - lo) / w), steps - 1)] += 1
+    return [(lo + i * w, c) for i, c in n]
+## The chance that a normally distributed value is below x.
+func normal_chance(x: float, middle: float = 0.0, spread: float = 1.0) -> float = 0.5 * (1 + _erf((x - middle) / (spread * 2.0 ** 0.5)))
+## A summary as text.
+func describe(xs: [float]) -> text = "count {xs.length()}, mean {mean(xs):.4}, deviation {if xs.length() > 1 then deviation(xs) else 0.0:.4}, min {xs.min() or 0.0:.4}, median {median(xs):.4}, max {xs.max() or 0.0:.4}"

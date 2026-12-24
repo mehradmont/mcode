@@ -1,0 +1,15 @@
+## The Windows registry: read and write settings of Windows and programs
+
+extern func _get(path: text, name: text) -> any = "reg_get"
+extern func _set(path: text, name: text, value: any) = "reg_set"
+extern func _delete(path: text, name: text, whole: bool) -> bool = "reg_delete"
+extern func _keys(path: text) -> [text] = "reg_keys"
+## A value or none: registry.get("HKCU\\Software\\MyApp", "color")
+func get(path: text, name: text = "") -> any = _get(path, name)
+## Stores a text or a whole number. Missing folders are created.
+func set(path: text, name: text, value: any) = _set(path, name, value)
+func delete(path: text, name: text) -> bool = _delete(path, name, false)
+## Deletes a folder with everything in it.
+func delete_all(path: text) -> bool = _delete(path, "", true)
+## The names of the folders inside a folder.
+func folders(path: text) -> [text] = _keys(path)

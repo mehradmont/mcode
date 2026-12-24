@@ -1,0 +1,239 @@
+# parallel, collections, database, html, http, socket, websocket, web
+use parallel
+use collections
+use database
+use html
+use http
+use socket
+use websocket
+use web
+use files
+use path
+use json
+
+test "parallel"
+    let t = parallel.start(() -> 6 * 7)
+    assert t.wait() == 42 and t.is_done()
+    assert parallel.map([1, 2, 3, 4, 5], x -> x * x) == [1, 4, 9, 16, 25]
+    var total = 0
+    let l = parallel.lock()
+    parallel.each(list_of(2000, 1), x -> l.use(() -> total += x))
+    assert total == 2000
+    let c = parallel.channel<int>(3)
+    parallel.run() do
+        for i in 1..100
+            c.send(i)
+        c.close()
+    var s = 0
+    for x in c
+        s += x
+    assert s == 5050 and c.receive() == none
+    var why = ""
+    let bad = parallel.run(() -> error_out())
+    try
+        bad.wait()
+    catch e
+        why = e.message
+    assert why == "inside"
+    # the garbage collector with many busy threads
+    let r = parallel.map([i for i in 1..16], n -> busy(n), workers: 8)
+    assert r == [i * 20000 for i in 1..16]
+    let q = parallel.channel<text>()
+    assert q.receive(0.02) == none
+
+func error_out()
+    fail "inside"
+func busy(n: int) -> int
+    var t = 0
+    for i in 1..20000
+        let l = [n, i, i + 1]
+        let s = "item {i}"
+        if s.length() > 3
+            t += l[0]
+    return t
+
+test "collections"
+    let q: collections.Queue<int> = collections.Queue()
+    for i in 1..300
+        q.add(i)
+    var s = 0
+    while not q.is_empty()
+        s += q.take() or 0
+    assert s == 45150 and q.take() == none
+    let p: collections.PriorityQueue<text> = collections.PriorityQueue()
+    p.add("c", 3)
+    p.add("a", 1)
+    p.add("b", 2)
+    p.add("a2", 1)
+    assert [p.take()!, p.take()!, p.take()!, p.take()!] == ["a", "a2", "b", "c"]
+    assert collections.count("banana".chars()).most_common(2) == [("a", 3), ("n", 2)]
+    let w = collections.WordTree()
+    for x in ["car", "cat", "dog", "سلام"]
+        w.add(x)
+    assert w.starting_with("ca") == ["car", "cat"] and w.contains("dog") and not w.contains("do")
+    assert collections.permutations([1, 2, 3]).length() == 6 and collections.combinations([1, 2, 3, 4], 2).length() == 6
+    assert collections.search_sorted([1, 3, 5], 4) == 2
+    let b: collections.TwoWayMap<text, int> = collections.TwoWayMap()
+    b.set("x", 1)
+    assert b.left(1) == "x" and b.right("x") == 1
+    let r: collections.Recent<int> = collections.Recent(3)
+    for i in 1..10
+        r.add(i)
+    assert r.to_list() == [8, 9, 10]
+    let k: collections.Stack<int> = collections.Stack()
+    k.push(1)
+    k.push(2)
+    assert k.pop() == 2 and k.peek() == 1
+
+test "database"
+    let db = database.open()
+    db.table("users", "id integer primary key, name text not null unique, age int, score real")
+    let id = db.insert("users", {"name": "علی", "age": 30, "score": 1.5})
+    db.insert("users", {"name": "Sara", "age": none, "score": 2})
+    assert id == 1 and db.value("select count(*) from users") == 2
+    let u = db.find("users", 1)
+    assert u.name == "علی" and u.age == 30 and u.score == 1.5 and db.find("users", 2).age == none and db.find("users", 9) == none
+    assert db.update("users", {"age": 31}, "id = ?", [1]) == 1 and db.all("users", "age > ?", [18])[0].age == 31
+    assert db.first("select * from users where name = :n", {"n": "Sara"}).id == 2
+    var kind = ""
+    try
+        db.transaction() do
+            db.insert("users", {"name": "New"})
+            db.insert("users", {"name": "Sara"})
+    catch e
+        kind = e.kind
+    assert kind == "constraint" and db.value("select count(*) from users") == 2
+    # a value that tries to break out stays a value
+    db.insert("users", {"name": "x'); drop table users; --"})
+    assert db.tables() == ["users"] and db.delete("users", "id > ?", [2]) == 1
+    let f = path.join(files.temp(), "mcode-test.db")
+    if files.exists(f)
+        files.delete(f)
+    let d2 = database.open(f)
+    d2.table("t", "x")
+    d2.run("insert into t values (?)", [bytes([1, 2, 0, 3])])
+    d2.close()
+    let d3 = database.open(f)
+    let blob: bytes = d3.value("select x from t")
+    assert blob == bytes([1, 2, 0, 3])
+    d3.close()
+    files.delete(f)
+
+test "html"
+    let h = html.div([html.h1("A & B"), html.p("<x>", class: "big")], class: "card")
+    assert h.code == "<div class=\"card\"><h1>A &amp; B</h1><p class=\"big\">&lt;x&gt;</p></div>"
+    assert html.bullets([1, 2]).code == "<ul><li>1</li><li>2</li></ul>"
+    assert html.link("Go", "/a?b=1&c=\"2\"").code == "<a href=\"/a?b=1&amp;c=&quot;2&quot;\">Go</a>"
+    assert html.input("q", "v").code == "<input name=\"q\" type=\"text\" value=\"v\">"
+    assert "<title>T</title>" in html.page("T", "hi").code and "dir=\"rtl\"" in html.page("T", "hi", language: "fa").code
+    assert html.table(["a"], [["1"], ["2"]]).code.count("<tr>") == 3
+
+test "socket"
+    let s = socket.listen(0, "127.0.0.1")
+    let job = parallel.run() do
+        let c = s.accept()
+        while true
+            let l = c.receive_line()
+            if l == none
+                break
+            c.send_line(l.upper())
+        c.close()
+    let c = socket.connect("127.0.0.1", s.port())
+    c.send("hello\nwor")
+    assert c.receive_line() == "HELLO"
+    c.send("ld\n")
+    assert c.receive_line() == "WORLD"
+    c.close()
+    job.wait()
+    s.close()
+    let a = socket.udp()
+    let b = socket.udp()
+    b.timeout(5)
+    a.send("127.0.0.1", b.port(), "ping")
+    let m = b.receive()
+    assert text(m.data) == "ping" and m.port == a.port()
+
+type User
+    name: text
+    age: int
+
+test "web server and http client"
+    let app = web.app()
+    let users: [User] = []
+    app.get("/", _ -> html.page("Home", html.h1("Welcome")))
+    app.get("/plain", _ -> "سلام")
+    app.get("/users/:id/posts/:post", r -> {"id": r.param("id"), "post": r.param("post"), "q": r.get("q", "-")})
+    app.post("/users") do r
+        users.add(User.from(r.json()))
+        return web.json(users[-1], 201)
+    app.get("/users", _ -> web.json(users))
+    app.post("/form", r -> "{r.field("name")}/{r.field("x")}")
+    app.get("/count") do r
+        let s = r.session()
+        let n: any = s.get("n") or 0
+        s["n"] = int(n) + 1
+        return text(s["n"])
+    app.get("/crash") do _
+        fail "secret details"
+        return ""
+    app.get("/old", _ -> web.redirect("/plain"))
+    app.before(r -> if r.path.starts_with("/admin") then web.problem(401, "log in first") else none)
+    let dir = path.join(files.temp(), "mcode-web-test")
+    files.create_folder(dir)
+    files.write(path.join(dir, "a.css"), "x")
+    files.write(path.join(files.temp(), "outside.txt"), "no")
+    app.files("/static", dir)
+    app.live("/echo") do c, _
+        for m in c
+            c.send("echo " + m)
+    let base = "http://127.0.0.1:{app.start_in_background()}"
+    let r = http.get(base + "/")
+    assert r.status == 200 and "<h1>Welcome</h1>" in r.text() and r.header("Content-Type") == "text/html; charset=utf-8"
+    assert http.get(base + "/plain").text() == "سلام"
+    let j = http.get(base + "/users/5/posts/ab", query: {"q": "a b&c"}).json()
+    assert j.id == "5" and j.post == "ab" and j.q == "a b&c"
+    let c = http.post(base + "/users", {"name": "Ali", "age": 30})
+    assert c.status == 201 and c.json().name == "Ali" and http.get_json(base + "/users")[0].age == 30
+    assert http.post(base + "/users", {"nme": "Ali"}).status == 400
+    assert http.request("POST", base + "/users", bytes("\{bad")).status == 400
+    assert http.post_form(base + "/form", {"name": "علی رضا", "x": "1&2"}).text() == "علی رضا/1&2"
+    let k = http.get(base + "/count").header("set-cookie").before(";")
+    assert k.starts_with("sid=") and http.get(base + "/count", {"Cookie": k}).text() == "2"
+    let bad = http.get(base + "/crash")
+    assert bad.status == 500 and "secret" not in bad.text()
+    assert http.get(base + "/nothing").status == 404 and http.request("PUT", base + "/plain").status == 405
+    assert http.get(base + "/old").text() == "سلام" and http.get(base + "/admin/x").status == 401
+    assert http.get(base + "/static/a.css").header("content-type") == "text/css; charset=utf-8"
+    assert http.get(base + "/static/%2e%2e/outside.txt").status == 404 and http.get(base + "/static/..%5coutside.txt").status == 404
+    let form = "--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nPic\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../p.bin\"\r\n\r\n\0\r\n1\r\n--XX--\r\n"
+    let q = web.Request("POST", "/", {}, {"content-type": "multipart/form-data; boundary=XX"}, bytes(form))
+    assert q.field("name") == "Pic" and q.file("f")!.name == "p.bin" and q.file("f")!.data == bytes("\0\r\n1")
+    let w = websocket.connect("ws://127.0.0.1:{app.port()}/echo")
+    w.send("one")
+    assert w.receive() == "echo one"
+    let big = "س" * 70000
+    w.send(big)
+    assert w.receive() == "echo " + big
+    w.close()
+    let many = parallel.map([i for i in 1..40], i -> http.get(base + "/users/{i}/posts/1").json().id, workers: 8)
+    assert many.map(x -> text(x)) == [text(i) for i in 1..40]
+    app.stop()
+    files.delete(dir)
+    var kind = ""
+    try
+        http.get("http://127.0.0.1:1/", timeout: 3)
+    catch e
+        kind = e.kind
+    assert kind == "network"
+
+test "html in mixed lists"
+    let name = "<b>"
+    assert html.p(["Hi ", html.strong(name), 5, none, true]).code == "<p>Hi <strong>&lt;b&gt;</strong>5true</p>"
+    assert html.div([html.p("a"), "x < y", [html.em("b"), "&"]]).code == "<div><p>a</p>x &lt; y<em>b</em>&amp;</div>"
+    # data from outside never counts as finished html, whatever it looks like
+    let evil: any = json.parse('{"code": "<script>", "list": ["<i>", {"code": "<u>"}]}')
+    assert "<script>" not in html.div(["a", evil]).code and "<script>" not in html.div(evil).code
+    assert "<u>" not in html.div(["a", 1, evil["list"]]).code and "&lt;i&gt;" in html.div(evil["list"]).code
+    let a: any = html.em("b")
+    assert json.write([a]) == '["<em>b</em>"]' and "<em>" not in html.p(json.parse(json.write([a]))).code
+    assert "<em>" not in html.p("{a}!").code

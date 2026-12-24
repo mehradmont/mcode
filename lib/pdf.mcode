@@ -1,0 +1,345 @@
+## PDF documents with headings, paragraphs, tables, pictures and Persian text
+use image
+use persian
+use compress
+use files
+
+extern func _font(b: bytes) -> ptr = "ft_load"
+extern func _glyph(f: ptr, code: int) -> int = "ft_glyph"
+extern func _advance(f: ptr, glyph: int) -> int = "ft_advance"
+extern func _units(f: ptr) -> float = "ft_units"
+extern func _metrics(f: ptr) -> [int] = "ft_metrics"
+
+func _get(b: bytes, at: int, size: int) -> int
+    var r = 0
+    for i in 0..<size
+        r = r << 8 | b[at + i]
+    return r
+func _put(b: bytes, v: int, size: int)
+    for i in size - 1..0 by -1
+        b.add(v >> (8 * i) & 255)
+func _bold_file() -> text?
+    for f in ["C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\tahomabd.ttf", "C:\\Windows\\Fonts\\arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+        if files.is_file(f)
+            return f
+    return none
+func _normal_file() -> text
+    for f in ["C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf", "C:\\Windows\\Fonts\\arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+        if files.is_file(f)
+            return f
+    fail error("no font was found; give one with pdf.new(font: file)", kind: "font")
+
+## A font inside a document; only the used letters are stored.
+type _Face
+    data: bytes
+    f: ptr
+    units: float
+    # glyph -> letter
+    used: {int: text} = {}
+    func width(t: text, size: float) -> float
+        var w = 0
+        for c in t
+            w += _advance(my.f, _glyph(my.f, c.code()))
+        return w * size / my.units
+    func codes(t: text) -> text
+        let out: [text] = []
+        for c in t
+            let g = _glyph(my.f, c.code())
+            my.used[g] = c
+            out.add("{g:04x}")
+        return out.join("")
+    func small() -> bytes
+        let d = my.data
+        let tables: {text: (int, int)} = {}
+        for i in 0..<_get(d, 4, 2)
+            let at = 12 + i * 16
+            tables[text(d.slice(at, at + 4))] = (_get(d, at + 8, 4), _get(d, at + 12, 4))
+        if "glyf" not in tables
+            return d
+        let loca = tables["loca"]
+        let glyf = tables["glyf"].0
+        let long = _get(d, tables["head"].0 + 50, 2) == 1
+        let n = _get(d, tables["maxp"].0 + 4, 2)
+        func at(g: int) -> int = if long then _get(d, loca.0 + g * 4, 4) else _get(d, loca.0 + g * 2, 2) * 2
+        # letters made of other letters need those too
+        let need: {int} = {0}
+        let todo = my.used.keys().copy()
+        while not todo.is_empty()
+            let g = todo.pop()
+            if g in need and g != 0 or g >= n
+                continue
+            need.add(g)
+            let s = glyf + at(g)
+            if at(g + 1) > at(g) and _get(d, s, 2) >= 0x8000
+                var p = s + 10
+                while true
+                    let flags = _get(d, p, 2)
+                    todo.add(_get(d, p + 2, 2))
+                    p += 4 + (if flags & 1 != 0 then 4 else 2) + (if flags & 8 != 0 then 2 else if flags & 0x40 != 0 then 4 else if flags & 0x80 != 0 then 8 else 0)
+                    if flags & 0x20 == 0
+                        break
+        let body = bytes()
+        let index = bytes()
+        for g in 0..<n
+            _put(index, body.length(), 4)
+            if g in need
+                body.extend_with(d.slice(glyf + at(g), glyf + at(g + 1)))
+                while body.length() % 4 != 0
+                    body.add(0)
+        _put(index, body.length(), 4)
+        let parts: [(text, bytes)] = []
+        for name in ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"]
+            if name in tables
+                let (s, l) = tables[name]
+                let b = if name == "glyf" then body else if name == "loca" then index else d.slice(s, s + l)
+                if name == "head"
+                    b[50] = 0
+                    b[51] = 1
+                parts.add((name, b))
+        let out = bytes([0, 1, 0, 0])
+        for v in [parts.length(), 128, 3, parts.length() * 16 - 128]
+            _put(out, v, 2)
+        var place = 12 + parts.length() * 16
+        for (name, b) in parts
+            out.extend_with(bytes(name))
+            _put(out, 0, 4)
+            _put(out, place, 4)
+            _put(out, b.length(), 4)
+            place += (b.length() + 3) // 4 * 4
+        for (_, b) in parts
+            out.extend_with(b)
+            while out.length() % 4 != 0
+                out.add(0)
+        return out
+
+func _n(x: float) -> text = "{x:.2}"
+func _rgb(color: text) -> text
+    let c = image.color_number(color)
+    return "{_n((c >> 16) / 255)} {_n((c >> 8 & 255) / 255)} {_n((c & 255) / 255)}"
+
+## A document. Text flows down the page and continues on the next one.
+## Positions are in points (1/72 inch) from the top left corner.
+type Document
+    width: float
+    height: float
+    margin: float
+    ## The place where the next text goes.
+    y: float
+    ## Right to left, for Persian and Arabic.
+    rtl = false
+    size = 11.0
+    color = "#222222"
+    title_text = ""
+    footer = ""
+    _faces: [_Face] = []
+    _pages: [[text]] = []
+    _images: [bytes] = []
+    _sizes: [(int, int)] = []
+
+    func _page() -> [text] = my._pages[-1]
+    func page_count() -> int = my._pages.length()
+    func new_page() -> Document
+        my._pages.add([])
+        my.y = my.margin
+        return me
+    func _room(h: float)
+        if my.y + h > my.height - my.margin
+            me.new_page()
+    ## The width of a text in points.
+    func text_width(value: text, size: float = 11.0, bold: bool = false) -> float = my._faces[if bold then 1 else 0].width(persian.visual(value), size)
+    ## Writes one line at an exact place; y is the top of the text.
+    func text_at(value: text, x: float, y: float, size: float = 11.0, color: text = "", bold: bool = false, align: text = "left")
+        let k = if bold then 1 else 0
+        let v = persian.visual(value)
+        let w = if align == "left" then 0.0 else my._faces[k].width(v, size)
+        let at = x - (if align == "center" then w / 2 else w)
+        me._page().add("BT /F{k} {_n(size)} Tf {_rgb(if color.is_empty() then my.color else color)} rg {_n(at)} {_n(my.height - y - size * 0.95)} Td <{my._faces[k].codes(v)}> Tj ET")
+    ## Splits a text into lines that fit.
+    func wrap(value: text, width: float, size: float = 11.0, bold: bool = false) -> [text]
+        let out: [text] = []
+        for part in value.split("\n")
+            var l = ""
+            for w in part.words()
+                let next = if l.is_empty() then w else l + " " + w
+                if not l.is_empty() and me.text_width(next, size, bold) > width
+                    out.add(l)
+                    l = w
+                else
+                    l = next
+            out.add(l)
+        return out
+    ## Writes a paragraph. align: "start", "center" or "end"
+    func text(value, size: float = 0.0, color: text = "", bold: bool = false, align: text = "start") -> Document
+        let s = if size == 0 then my.size else size
+        let room = my.width - 2 * my.margin
+        for l in me.wrap(text(value), room, s, bold)
+            me._room(s * 1.5)
+            let right = my.rtl != (align == "end")
+            me.text_at(l, if align == "center" then my.width / 2 else if right then my.width - my.margin else my.margin, my.y, s, color, bold, if align == "center" then "center" else if right then "right" else "left")
+            my.y += s * 1.5
+        my.y += s * 0.4
+        return me
+    func title(value: text) -> Document
+        my.title_text = value
+        return me.text(value, 22, bold: true)
+    func heading(value: text) -> Document
+        me._room(70)
+        my.y += 8
+        return me.text(value, 15, bold: true)
+    func bullets(items: [text]) -> Document
+        for i in items
+            let room = my.width - 2 * my.margin - 16
+            for k, l in me.wrap(i, room, my.size)
+                me._room(my.size * 1.5)
+                if k == 0
+                    me.circle(if my.rtl then my.width - my.margin - 5 else my.margin + 5, my.y + my.size * 0.6, 1.8, my.color)
+                me.text_at(l, if my.rtl then my.width - my.margin - 16 else my.margin + 16, my.y, my.size, align: if my.rtl then "right" else "left")
+                my.y += my.size * 1.5
+        my.y += my.size * 0.4
+        return me
+    func space(points: float = 12.0) -> Document
+        my.y += points
+        return me
+    func rect(x: float, y: float, width: float, height: float, color: text)
+        me._page().add("{_rgb(color)} rg {_n(x)} {_n(my.height - y - height)} {_n(width)} {_n(height)} re f")
+    func line_at(x0: float, y0: float, x1: float, y1: float, color: text = "#cccccc", thickness: float = 0.7)
+        me._page().add("{_rgb(color)} RG {_n(thickness)} w {_n(x0)} {_n(my.height - y0)} m {_n(x1)} {_n(my.height - y1)} l S")
+    func circle(x: float, y: float, radius: float, color: text)
+        let k = radius * 0.5523
+        let v = my.height - y
+        me._page().add("{_rgb(color)} rg {_n(x + radius)} {_n(v)} m {_n(x + radius)} {_n(v + k)} {_n(x + k)} {_n(v + radius)} {_n(x)} {_n(v + radius)} c {_n(x - k)} {_n(v + radius)} {_n(x - radius)} {_n(v + k)} {_n(x - radius)} {_n(v)} c {_n(x - radius)} {_n(v - k)} {_n(x - k)} {_n(v - radius)} {_n(x)} {_n(v - radius)} c {_n(x + k)} {_n(v - radius)} {_n(x + radius)} {_n(v - k)} {_n(x + radius)} {_n(v)} c f")
+    ## A horizontal line across the page.
+    func line() -> Document
+        me._room(10)
+        me.line_at(my.margin, my.y + 3, my.width - my.margin, my.y + 3)
+        my.y += 10
+        return me
+    ## A table; the first row is the header.
+    func table<T>(rows: [[T]], header_color: text = "#5b4bdb") -> Document
+        if rows.is_empty()
+            return me
+        let cells = [[text(c) for c in r] for r in rows]
+        let n = cells.map(r -> r.length()).max() or 1
+        # columns get room by the length of their content
+        let want = list_of(n, 30.0)
+        for i, r in cells.indexed()
+            for k, c in r.indexed()
+                want[k] = max(want[k], min(me.text_width(c, my.size, i == 0) + 14, 260.0))
+        let room = my.width - 2 * my.margin
+        let sum = want.sum()
+        let wide = want.map(w -> w * room / sum)
+        for i, r in cells.indexed()
+            let texts = [me.wrap(c, wide[k] - 12, my.size, i == 0) for k, c in r.indexed()]
+            let h = (texts.map(t -> t.length()).max() or 1) * my.size * 1.4 + 8
+            me._room(h)
+            if i == 0
+                me.rect(my.margin, my.y, room, h, header_color)
+            else if i % 2 == 0
+                me.rect(my.margin, my.y, room, h, "#f4f4f8")
+            var x = if my.rtl then my.width - my.margin else my.margin
+            for k, t in texts.indexed()
+                for j, l in t
+                    me.text_at(l, if my.rtl then x - 6 else x + 6, my.y + 4 + j * my.size * 1.4, my.size, if i == 0 then "white" else "", i == 0, if my.rtl then "right" else "left")
+                x += if my.rtl then -wide[k] else wide[k]
+            my.y += h
+            me.line_at(my.margin, my.y, my.width - my.margin, my.y, "#e2e2ea", 0.5)
+        my.y += 12
+        return me
+    ## Puts a picture on the page; width in points, 0 = as wide as fits.
+    func image(picture: image.Image, width: float = 0.0, align: text = "center") -> Document
+        let room = my.width - 2 * my.margin
+        let w = if width == 0 then min(room, float(picture.width)) else min(width, room)
+        let h = w * picture.height / picture.width
+        me._room(h)
+        me.image_at(picture, if align == "center" then (my.width - w) / 2 else if align == "end" then my.width - my.margin - w else my.margin, my.y, w, h)
+        my.y += h + 10
+        return me
+    func image_at(picture: image.Image, x: float, y: float, width: float, height: float)
+        # transparent parts become white
+        let p = image.new(picture.width, picture.height, "white")
+        p.draw(picture, 0, 0)
+        let rgb = zero_bytes(p.width * p.height * 3)
+        for i in 0..<p.width * p.height
+            for k in 0..2
+                rgb[i * 3 + k] = p.pixels[i * 4 + k]
+        my._images.add(rgb)
+        my._sizes.add((p.width, p.height))
+        me._page().add("q {_n(width)} 0 0 {_n(height)} {_n(x)} {_n(my.height - y - height)} cm /I{my._images.length() - 1} Do Q")
+
+    func to_bytes() -> bytes
+        if not my.footer.is_empty()
+            let keep = my._pages
+            for i in 0..<keep.length()
+                my._pages = keep.slice(0, i + 1)
+                me.text_at(my.footer.replace("#", text(i + 1)), my.width / 2, my.height - my.margin * 0.6, 9, "#888888", align: "center")
+            my._pages = keep
+        let out = bytes("%PDF-1.5\n%")
+        out.extend_with(bytes([226, 227, 207, 211, 10]))
+        let places: [int] = []
+        func object(content: text, data: bytes?) -> int
+            places.add(out.length())
+            out.extend_with(bytes("{places.length()} 0 obj\n"))
+            if data != none
+                let z = compress.zlib(data)
+                out.extend_with(bytes("<<{content}/Filter/FlateDecode/Length {z.length()}>>stream\n"))
+                out.extend_with(z)
+                out.extend_with(bytes("\nendstream"))
+            else
+                out.extend_with(bytes(content))
+            out.extend_with(bytes("\nendobj\n"))
+            return places.length()
+        let fonts: [text] = []
+        for i, f in my._faces.indexed()
+            if f.used.is_empty()
+                continue
+            let k = 1000 / f.units
+            let m = _metrics(f.f)
+            let small = f.small()
+            let file = object("/Length1 {small.length()}", small)
+            let info = object("<</Type/FontDescriptor/FontName/MCODE{char(65 + i)}+Font/Flags 32/FontBBox[-1000 -500 2000 1200]/ItalicAngle 0/Ascent {round(m[0] * k)}/Descent {round(m[1] * k)}/CapHeight 700/StemV 80/FontFile2 {file} 0 R>>", none)
+            let gs = f.used.keys().sort()
+            let w = gs.map(g -> "{g}[{round(_advance(f.f, g) * k)}]").join("")
+            let child = object("<</Type/Font/Subtype/CIDFontType2/BaseFont/MCODE{char(65 + i)}+Font/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {info} 0 R/DW 1000/W[{w}]/CIDToGIDMap/Identity>>", none)
+            let map = ["/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def /CMapType 2 def 1 begincodespacerange <0000> <ffff> endcodespacerange"]
+            for start in range(0, gs.length(), 100)
+                let some = gs.slice(start, start + 100)
+                map.add("{some.length()} beginbfchar")
+                for g in some
+                    let c = f.used[g].code()
+                    map.add(if c < 0x10000 then "<{g:04x}> <{c:04x}>" else "<{g:04x}> <{0xd800 + (c - 0x10000 >> 10):04x}{0xdc00 + (c - 0x10000 & 1023):04x}>")
+                map.add("endbfchar")
+            map.add("endcmap end end")
+            let uni = object("", bytes(map.join("\n")))
+            fonts.add("/F{i} {object("<</Type/Font/Subtype/Type0/BaseFont/MCODE{char(65 + i)}+Font/Encoding/Identity-H/DescendantFonts[{child} 0 R]/ToUnicode {uni} 0 R>>", none)} 0 R")
+        let pics = [object("/Type/XObject/Subtype/Image/Width {my._sizes[i].0}/Height {my._sizes[i].1}/ColorSpace/DeviceRGB/BitsPerComponent 8", b) for i, b in my._images.indexed()]
+        let res = object("<</Font<<{fonts.join("")}>>/XObject<<{[("/I{i} {p} 0 R") for i, p in pics].join("")}>>>>", none)
+        let parent = places.length() + my._pages.length() * 2 + 1
+        let kids: [text] = []
+        for p in my._pages
+            let c = object("", bytes(p.join("\n")))
+            kids.add("{object("<</Type/Page/Parent {parent} 0 R/MediaBox[0 0 {_n(my.width)} {_n(my.height)}]/Resources {res} 0 R/Contents {c} 0 R>>", none)} 0 R")
+        object("<</Type/Pages/Count {kids.length()}/Kids[{kids.join(" ")}]>>", none)
+        let root = object("<</Type/Catalog/Pages {parent} 0 R>>", none)
+        let info = object("<</Title<feff{[("{c.code():04x}") for c in my.title_text if c.code() < 0x10000].join("")}>/Producer(Mcode)>>", none)
+        let start = out.length()
+        out.extend_with(bytes("xref\n0 {places.length() + 1}\n0000000000 65535 f \n" + places.map(p -> "{p:010} 00000 n \n").join("") + "trailer\n<</Size {places.length() + 1}/Root {root} 0 R/Info {info} 0 R>>\nstartxref\n{start}\n%%EOF\n"))
+        return out
+    func save(file: text) = files.write_bytes(file, me.to_bytes())
+
+## A new document. paper: "A4", "A5" or "letter"; footer may hold # for the page number.
+func new(paper: text = "A4", rtl: bool = false, margin: float = 50.0, landscape: bool = false, footer: text = "", font: text = "", bold_font: text = "") -> Document
+    let (w, h) = match paper.lower()
+        "a4" -> (595.28, 841.89)
+        "a5" -> (419.53, 595.28)
+        "a3" -> (841.89, 1190.55)
+        "letter" -> (612.0, 792.0)
+        else -> fail error("unknown paper '{paper}'", kind: "pdf")
+    let d = Document(if landscape then h else w, if landscape then w else h, margin, margin, rtl)
+    d.footer = footer
+    let normal = if font.is_empty() then _normal_file() else font
+    let bold = if not bold_font.is_empty() then bold_font else if font.is_empty() then _bold_file() or normal else font
+    for f in [normal, bold]
+        let b = files.read_bytes(f)
+        let p = _font(b)
+        d._faces.add(_Face(b, p, _units(p)))
+    return d.new_page()

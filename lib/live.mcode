@@ -1,0 +1,93 @@
+## Interactive web pages written only in Mcode; no JavaScript needed
+use web
+use html
+use json
+use websocket
+use parallel
+
+## What a page can do while it is built. Every visitor has an own page.
+type Page
+    _work: {text: func(text)} = {}
+    _count = 0
+    _c: websocket.Connection? = none
+    _view: () -> html.Html
+    _start: (() -> html.Html)? = none
+    func _id(work: func(text)) -> text
+        my._count += 1
+        let id = "e{my._count}"
+        my._work[id] = work
+        return id
+    ## A button that runs work.
+    func button(content, work: func(), class: text = "") -> html.Html = html.tag("button", content, class, attributes: {"type": "button", "data-click": me._id(_ -> work())})
+    ## Makes any element clickable.
+    func clickable(name: text, content, work: func(), class: text = "") -> html.Html = html.tag(name, content, class, attributes: {"data-click": me._id(_ -> work())})
+    ## An input that reports every change.
+    func input(value: text, change: func(text), hint: text = "", kind: text = "text", class: text = "") -> html.Html = html.tag("input", "", class, attributes: {"type": kind, "value": value, "placeholder": hint, "data-input": me._id(change)})
+    ## An input that reports when Enter is pressed, and is then emptied.
+    func enter(work: func(text), hint: text = "", class: text = "") -> html.Html = html.tag("input", "", class, attributes: {"type": "text", "placeholder": hint, "data-enter": me._id(work)})
+    func checkbox(label: text, on: bool, change: func(bool)) -> html.Html
+        let a = {"type": "checkbox", "data-check": me._id(v -> change(v == "true"))}
+        if on
+            a["checked"] = "true"
+        return html.tag("label", html.tag("input", "", attributes: a) + html.raw(" ") + label.to_html())
+    func choice(options: [text], chosen: text, change: func(text)) -> html.Html
+        return html.tag("select", [html.tag("option", o, attributes: if o == chosen then {"selected": "true"} else {"value": o}) for o in options], attributes: {"data-input": me._id(change)})
+    func _build() -> text
+        my._work.clear()
+        my._count = 0
+        return my._view().code
+    ## Shows the page again, for example after something changed in the background.
+    func refresh()
+        let c = my._c
+        if c != none and c.is_open()
+            c.send(me._build())
+
+let _script = '''
+    (() => {
+      const root = document.getElementById("live"); let ws, queue = [];
+      const morph = (a, b) => {
+        if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) { a.replaceWith(b.cloneNode(true)); return; }
+        if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+        for (const x of [...a.attributes]) if (!b.hasAttribute(x.name)) a.removeAttribute(x.name);
+        for (const x of b.attributes) if (a.getAttribute(x.name) !== x.value) a.setAttribute(x.name, x.value);
+        if (a.nodeName === "INPUT") { if (a.type === "checkbox") a.checked = b.hasAttribute("checked"); else if (a !== document.activeElement && a.dataset.input) a.value = b.getAttribute("value") || ""; }
+        const p = [...a.childNodes], q = [...b.childNodes];
+        q.forEach((n, i) => p[i] ? morph(p[i], n) : a.appendChild(n.cloneNode(true)));
+        p.slice(q.length).forEach(n => n.remove());
+      };
+      const send = (id, v) => { const m = JSON.stringify([id, v]); ws.readyState === 1 ? ws.send(m) : queue.push(m); };
+      const open = () => {
+        ws = new WebSocket(location.href.replace(/^http/, "ws").replace(/[?#].*/, ""));
+        ws.onopen = () => { queue.splice(0).forEach(m => ws.send(m)); };
+        ws.onmessage = e => { const t = document.createElement("div"); t.innerHTML = e.data; t.id = "live"; morph(root, t); };
+        ws.onclose = () => setTimeout(open, 1000);
+      };
+      root.addEventListener("click", e => { const t = e.target.closest("[data-click]"); if (t) { e.preventDefault(); send(t.dataset.click, ""); } });
+      root.addEventListener("input", e => { const d = e.target.dataset; if (d.input) send(d.input, e.target.value); if (d.check) send(d.check, String(e.target.checked)); });
+      root.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.dataset.enter) { send(e.target.dataset.enter, e.target.value); e.target.value = ""; } });
+      open();
+    })();
+    '''
+## Adds an interactive page. 'make' is called for every visitor and returns the function that
+## builds the page:  live.page(app, "/", "Counter", ui -> counter(ui))
+func page(app: web.App, address: text, title: text, make: (Page) -> (() -> html.Html), style: text = html.default_style, language: text = "en")
+    func fresh() -> Page
+        let p = Page({}, 0, none, () -> html.raw(""))
+        p._view = make(p)
+        return p
+    app.get(address) do _
+        return html.page(title, html.div(html.raw(fresh()._build()), id: "live") + html.script(_script), style, language)
+    app.live(address) do c, _
+        let p = app.locked(() -> fresh())
+        p._c = c
+        app.locked(() -> c.send(p._build()))
+        for m in c
+            let e = json.parse(m)
+            app.locked() do
+                let w = p._work.get(text(e[0]))
+                if w != none
+                    try
+                        w(text(e[1]))
+                    catch x
+                        say "error: {x}"
+                return c.send(p._build())

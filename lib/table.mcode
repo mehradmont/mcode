@@ -1,0 +1,150 @@
+## Data tables like in Excel or R: filter, group, sort, join
+use csv
+use json
+use console
+
+type Table
+    columns: [text]
+    rows: [[any]]
+    func _at(name: text) -> int
+        let i = my.columns.index_of(name)
+        if i < 0
+            fail error("there is no column '{name}' (columns: {my.columns.join(", ")})", kind: "table")
+        return i
+    func length() -> int = my.rows.length()
+    ## All values of a column.
+    func column(name: text) -> [any]
+        let i = me._at(name)
+        return my.rows.map(r -> r[i])
+    ## The numbers of a column; empty cells are left out.
+    func numbers(name: text) -> [float] = [float(v) for v in me.column(name) if v != none and v != ""]
+    func texts(name: text) -> [text] = [if v == none then "" else text(v) for v in me.column(name)]
+    ## One row as a map.
+    func row(i: int) -> {text: any} = {c: my.rows[i][j] for j, c in my.columns}
+    func to_records() -> [{text: any}] = [me.row(i) for i in 0..<my.rows.length()]
+    ## Only the rows that fit: t.filter(r -> r.age > 18)
+    func filter(test: (any) -> bool) -> Table = Table(my.columns, [my.rows[i] for i in 0..<my.rows.length() if test(me.row(i))])
+    ## Only some columns.
+    func select(names: [text]) -> Table
+        let at = names.map(n -> me._at(n))
+        return Table(names, my.rows.map(r -> at.map(i -> r[i])))
+    ## A new or changed column: t.with("total", r -> r.price * r.count)
+    func with(name: text, f: (any) -> any) -> Table
+        let i = my.columns.index_of(name)
+        let out: [[any]] = []
+        for j, r in my.rows
+            let n = r.copy()
+            let v = f(me.row(j))
+            if i < 0
+                n.add(v)
+            else
+                n[i] = v
+            out.add(n)
+        return Table(if i < 0 then my.columns + [name] else my.columns, out)
+    func rename(old: text, new: text) -> Table = Table(my.columns.map(c -> if c == old then new else c), my.rows)
+    func drop(names: [text]) -> Table = me.select(my.columns.filter(c -> c not in names))
+    func sort(name: text, down: bool = false) -> Table
+        let i = me._at(name)
+        return Table(my.columns, my.rows.sort_with((a, b) -> (if down then -1 else 1) * _compare(a[i], b[i])))
+    func take(n: int) -> Table = Table(my.columns, my.rows.take(n))
+    func skip(n: int) -> Table = Table(my.columns, my.rows.drop(n))
+    ## Groups rows and combines them: t.group("city", \{"people": "count", "age": "mean"})
+    ## Ways to combine: count, sum, mean, min, max, first, last, list, unique.
+    func group(name: text, combine: {text: text}) -> Table
+        let i = me._at(name)
+        let groups: {text: [[any]]} = {}
+        let keys: {text: any} = {}
+        for r in my.rows
+            let k = if r[i] == none then "" else text(r[i])
+            if k not in groups
+                groups[k] = []
+                keys[k] = r[i]
+            groups[k].add(r)
+        let out: [[any]] = []
+        for k, rs in groups
+            let n: [any] = [keys[k]]
+            let part = Table(my.columns, rs)
+            for c, how in combine
+                n.add(part.combine(if c in my.columns then c else name, how))
+            out.add(n)
+        return Table([name] + combine.keys(), out)
+    ## One value for a whole column.
+    func combine(name: text, how: text) -> any
+        let vs = me.column(name)
+        if how == "count"
+            return vs.length()
+        if how == "first"
+            return vs.first() or none
+        if how == "last"
+            return vs.last() or none
+        if how == "list"
+            return vs
+        if how == "unique"
+            return vs.map(v -> text(v)).unique().length()
+        let ns = me.numbers(name)
+        return match how
+            "sum" -> _whole(ns.sum())
+            "mean" -> if ns.is_empty() then 0.0 else ns.average()
+            "min" -> _whole(ns.min() or 0.0)
+            "max" -> _whole(ns.max() or 0.0)
+            else -> none
+    ## Adds the columns of another table where a column has the same value.
+    func join(other: Table, on: text, keep_all: bool = false) -> Table
+        let a = me._at(on)
+        let b = other._at(on)
+        let found: {text: [[any]]} = {}
+        for r in other.rows
+            found.get_or_add(text(r[b]), () -> []).add(r)
+        let more = [i for i in 0..<other.columns.length() if i != b]
+        let out: [[any]] = []
+        for r in my.rows
+            for o in found.get_or(text(r[a]), [])
+                out.add(r + more.map(i -> o[i]))
+            if keep_all and text(r[a]) not in found
+                let empty: [any] = [none for _ in more]
+                out.add(r + empty)
+        return Table(my.columns + more.map(i -> other.columns[i]), out)
+    func to_csv() -> text = csv.write([my.columns] + my.rows.map(r -> r.map(v -> if v == none then "" else text(v))))
+    func save(file: text) = csv.save(file, [my.columns] + my.rows.map(r -> r.map(v -> if v == none then "" else text(v))))
+    func to_text() -> text
+        let shown = my.rows.take(30).map(r -> r.map(v -> if v == none then "" else if v is float then text(round_to(v, 4)) else text(v)))
+        return console.table_text([my.columns] + shown) + (if my.rows.length() > 30 then "\n... {my.rows.length()} rows" else "")
+
+func _whole(x: float) -> any
+    if x == float(int(x))
+        return int(x)
+    return x
+func _compare(a: any, b: any) -> int
+    if a == none or b == none
+        return if a == none and b == none then 0 else if a == none then 1 else -1
+    if a is text and b is text
+        return if a < b then -1 else if a > b then 1 else 0
+    if a is text or b is text
+        return if text(a) < text(b) then -1 else 1
+    return if a < b then -1 else if a > b then 1 else 0
+func _guess(v: text) -> any
+    let t = v.trim()
+    if t.is_empty()
+        return none
+    let i = t.to_int()
+    if i != none and (t[0] != "0" or t == "0")
+        return i
+    let f = t.to_float()
+    return if f != none and i == none then f else v
+## Creates a table: table.new(["name", "age"], [["Ali", 30], ["Sara", 25]])
+func new(columns: [text], rows: [[any]] = []) -> Table = Table(columns, rows)
+## Creates a table from a list of maps, for example database rows.
+func from_records(records: [any]) -> Table
+    let names: [text] = []
+    for r in records
+        for k in r.keys()
+            if k not in names
+                names.add(k)
+    return Table(names, [[r[n] for n in names] for r in records])
+func parse_csv(source: text, separator: text = ",") -> Table
+    let rows = csv.parse(source, separator)
+    let n = rows[0].length()
+    return Table(rows[0], [[_guess(r.get(i) or "") for i in 0..<n] for r in rows.drop(1)])
+func read_csv(file: text, separator: text = ",") -> Table = parse_csv(_read(file), separator)
+extern func _read(p: text) -> text = "fs_read_text"
+func read_json(file: text) -> Table = from_records(json.read(file).items())

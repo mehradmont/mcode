@@ -1,0 +1,74 @@
+## File paths: join them and take them apart
+
+extern func _abs(p: text) -> text = "fs_absolute"
+extern func _info(w: int) -> text = "sys_info"
+## "\" on Windows, "/" elsewhere.
+let separator = if _info(0) == "windows" then "\\" else "/"
+
+func _is_sep(c: text) -> bool = c == "/" or (c == "\\" and separator == "\\")
+func _last_sep(p: text) -> int
+    let a = p.find_last("/") or -1
+    return if separator == "\\" then max(a, p.find_last("\\") or -1) else a
+
+## Puts parts together: join("photos", "cat.png").
+func join(a: text, b: text, c: text = "", d: text = "") -> text
+    var r = a
+    for x in [b, c, d]
+        if not x.is_empty()
+            if is_absolute(x) or r.is_empty()
+                r = x
+            else if _is_sep(r[-1])
+                r += x
+            else
+                r += separator + x
+    return r
+## The last part: name("a/b.txt") is "b.txt".
+func name(path: text) -> text = path.slice(_last_sep(path) + 1)
+## The name without its ending: stem("a/b.txt") is "b".
+func stem(path: text) -> text
+    let n = name(path)
+    let i = n.find_last(".") or -1
+    return if i <= 0 then n else n.slice(0, i)
+## The ending with its dot: extension("b.txt") is ".txt".
+func extension(path: text) -> text
+    let n = name(path)
+    let i = n.find_last(".") or -1
+    return if i <= 0 then "" else n.slice(i)
+## The folder part: folder("a/b.txt") is "a".
+func folder(path: text) -> text
+    let i = _last_sep(path)
+    if i < 0
+        return ""
+    if i == 0 or (i == 2 and path[1] == ":")
+        return path.slice(0, i + 1)
+    return path.slice(0, i)
+## The same path with another ending.
+func with_extension(path: text, ending: text) -> text = path.slice(0, path.length() - extension(path).length()) + (if ending.is_empty() or ending.starts_with(".") then ending else "." + ending)
+func is_absolute(path: text) -> bool
+    if path.is_empty()
+        return false
+    return _is_sep(path[0]) or (path.length() > 1 and path[1] == ":")
+## The full path, starting at the drive.
+func absolute(path: text) -> text = normalize(_abs(path))
+## The parts of a path.
+func parts(path: text) -> [text]
+    let p = if separator == "\\" then path.replace("\\", "/") else path
+    return p.split("/").filter(x -> x != "")
+## Removes "." and ".." from a path.
+func normalize(path: text) -> text
+    let out: [text] = []
+    for p in parts(path)
+        if p == ".."
+            if out.is_empty() or out[-1] == ".."
+                if not is_absolute(path)
+                    out.add(p)
+            else
+                out.pop()
+        else if p != "."
+            out.add(p)
+    var r = out.join(separator)
+    if is_absolute(path) and _is_sep(path[0])
+        r = separator + (if path.length() > 1 and separator == "\\" and _is_sep(path[1]) then separator else "") + r
+    else if r.ends_with(":")
+        r += separator
+    return if r.is_empty() then "." else r

@@ -1,0 +1,77 @@
+## A built-in SQL database (SQLite) in one file or in memory
+use parallel
+
+extern func _open(p: text) -> ptr = "db_open"
+extern func _close(d: ptr) = "db_close"
+extern func _query(d: ptr, sql: text, values: any) -> [any] = "db_query"
+extern func _last_id(d: ptr) -> int = "db_last_id"
+extern func _changes(d: ptr) -> int = "db_changes"
+
+type Database
+    _db: ptr
+    _lock: parallel.Lock
+
+    ## Runs a query and returns its rows: db.query("select * from users where age > ?", [18])
+    func query(sql: text, values: any = []) -> [any] = my._lock.get(() -> _query(my._db, sql, values))
+    ## The first row, or none.
+    func first(sql: text, values: any = []) -> any
+        let r = me.query(sql, values)
+        return if r.is_empty() then none else r[0]
+    ## The first value of the first row: db.value("select count(*) from users")
+    func value(sql: text, values: any = []) -> any
+        let r = me.query(sql, values)
+        if r.is_empty()
+            return none
+        let k = r[0].keys()
+        return if k.is_empty() then none else r[0][k[0]]
+    ## Runs a command and returns how many rows it changed.
+    func run(sql: text, values: any = []) -> int
+        return my._lock.get() do
+            _query(my._db, sql, values)
+            return _changes(my._db)
+    ## Creates a table when it does not exist: db.table("users", "id integer primary key, name text")
+    func table(name: text, columns: text)
+        me.run("create table if not exists {_name(name)} ({columns})")
+    ## Adds a row and returns its id: db.insert("users", \{"name": "Ali"})
+    func insert(table: text, row: any) -> int
+        let ks = row.keys()
+        let sql = "insert into {_name(table)} (" + ks.map(_name).join(", ") + ") values (" + ks.map(_ -> "?").join(", ") + ")"
+        let vs: [any] = [row[k] for k in ks]
+        return my._lock.get() do
+            _query(my._db, sql, vs)
+            return _last_id(my._db)
+    ## Changes rows: db.update("users", \{"age": 31}, "id = ?", [5])
+    func update(table: text, changes: any, where: text, values: [any] = []) -> int
+        let ks = changes.keys()
+        let vs: [any] = [changes[k] for k in ks]
+        vs.add_all(values)
+        return me.run("update {_name(table)} set " + ks.map(k -> _name(k) + " = ?").join(", ") + " where " + where, vs)
+    ## Deletes rows: db.delete("users", "id = ?", [5])
+    func delete(table: text, where: text, values: [any] = []) -> int = me.run("delete from {_name(table)} where {where}", values)
+    ## All rows of a table, or those that fit a condition.
+    func all(table: text, where: text = "", values: [any] = [], order: text = "") -> [any]
+        return me.query("select * from {_name(table)}" + (if where.is_empty() then "" else " where " + where) + (if order.is_empty() then "" else " order by " + order), values)
+    ## The row with an id, or none.
+    func find(table: text, id: int) -> any = me.first("select * from {_name(table)} where id = ?", [id])
+    ## Runs several changes as one: all of them happen, or none.
+    func transaction(work: func())
+        my._lock.use() do
+            _query(my._db, "savepoint mc", [])
+            try
+                work()
+            catch e
+                _query(my._db, "rollback to mc", [])
+                _query(my._db, "release mc", [])
+                fail e
+            _query(my._db, "release mc", [])
+    func tables() -> [text] = [text(r.name) for r in me.query("select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name")]
+    func close() = _close(my._db)
+
+func _name(n: text) -> text = "\"" + n.replace("\"", "\"\"") + "\""
+
+## Opens a database file (it is created when missing). ":memory:" keeps everything in memory.
+func open(file: text = ":memory:") -> Database
+    let d = _open(file)
+    if file != ":memory:"
+        _query(d, "pragma journal_mode = wal", [])
+    return Database(d, parallel.lock())

@@ -1,0 +1,150 @@
+## Colors, tables, menus and progress bars in the terminal
+
+extern func _size() -> [int] = "con_size"
+extern func _key() -> text = "con_key"
+extern func _is_terminal() -> bool = "con_is_terminal"
+extern func _secret() -> text = "con_secret"
+
+func _c(code: text, value: text) -> text = if _is_terminal() then "\e[{code}m{value}\e[0m" else value
+func red(value) -> text = _c("91", text(value))
+func green(value) -> text = _c("92", text(value))
+func yellow(value) -> text = _c("93", text(value))
+func blue(value) -> text = _c("94", text(value))
+func magenta(value) -> text = _c("95", text(value))
+func cyan(value) -> text = _c("96", text(value))
+func gray(value) -> text = _c("90", text(value))
+func bold(value) -> text = _c("1", text(value))
+func underline(value) -> text = _c("4", text(value))
+## Any color: console.color("hi", 255, 120, 0)
+func color(value, red: int, green: int, blue: int) -> text = _c("38;2;{red};{green};{blue}", text(value))
+func on_color(value, red: int, green: int, blue: int) -> text = _c("48;2;{red};{green};{blue}", text(value))
+
+func width() -> int = _size()[0]
+func height() -> int = _size()[1]
+## Is the output shown in a terminal (and not sent to a file)?
+func is_terminal() -> bool = _is_terminal()
+## Clears the screen.
+func clear()
+    if _is_terminal()
+        write("\e[2J\e[H")
+## Moves the cursor; the top left corner is 1, 1.
+func move(column: int, row: int) = write("\e[{row};{column}H")
+func hide_cursor() = write("\e[?25l")
+func show_cursor() = write("\e[?25h")
+## Waits for a key and returns it: "a", "enter", "up", "escape" ...
+func read_key() -> text = _key()
+## Asks a question without showing what is typed.
+func ask_secret(question: text) -> text
+    write(question)
+    return _secret()
+## Asks a yes/no question.
+func confirm(question: text, default: bool = true) -> bool
+    let a = ask("{question} [{if default then "Y/n" else "y/N"}] ").trim().lower()
+    return if a.is_empty() then default else a[0] in ["y", "ب", "آ"]
+## Asks for a whole number until the answer is one.
+func ask_int(question: text, low: int = -9000000000000000000, high: int = 9000000000000000000) -> int
+    repeat 1000
+        let a = ask(question).trim().to_int()
+        if a != none and a >= low and a <= high
+            return a
+        say red("please type a whole number" + (if low > -9000000000000000000 then " from {low} to {high}" else ""))
+    return low
+
+## The visible length of a text, without color codes; wide characters count double.
+func visible_length(value: text) -> int
+    var n = 0
+    var hidden = false
+    for c in value
+        if c == "\e"
+            hidden = true
+        else if hidden
+            if c.is_letter()
+                hidden = false
+        else
+            let k = c.code()
+            if k >= 0x300 and k < 0x370 or k >= 0x64b and k <= 0x65f or k == 0x200c or k == 0x200d
+                n += 0
+            else if k >= 0x1100 and k < 0x1160 or k >= 0x2e80 and k < 0xa4d0 or k >= 0xac00 and k < 0xd7a4 or k >= 0xf900 and k < 0xfb00 or k >= 0x1f300
+                n += 2
+            else
+                n += 1
+    return n
+func _pad(t: text, w: int) -> text = t + " " * max(w - visible_length(t), 0)
+## Text for a table with lines around it. The first row is the heading.
+func table_text<T>(rows: [[T]]) -> text
+    if rows.is_empty()
+        return ""
+    let cells = [[text(c) for c in r] for r in rows]
+    let n = cells.map(r -> r.length()).max() or 0
+    let ws = list_of(n, 0)
+    for r in cells
+        for i, c in r
+            ws[i] = max(ws[i], visible_length(c))
+    func rule(a: text, b: text, c: text) -> text = a + ws.map(w -> "─" * (w + 2)).join(b) + c
+    let out = [rule("┌", "┬", "┐")]
+    for i, r in cells
+        out.add("│" + [" " + _pad(if j < r.length() then r[j] else "", ws[j]) + " " for j in 0..<n].join("│") + "│")
+        if i == 0 and cells.length() > 1
+            out.add(rule("├", "┼", "┤"))
+    out.add(rule("└", "┴", "┘"))
+    return out.join("\n")
+## Prints a table: console.table([["Name", "Age"], ["Ali", "30"]])
+func table<T>(rows: [[T]])
+    say table_text(rows)
+## Prints a text in a box.
+func box(message: text)
+    let ls = message.lines()
+    let w = ls.map(visible_length).max() or 0
+    say "╭" + "─" * (w + 2) + "╮"
+    for l in ls
+        say "│ " + _pad(l, w) + " │"
+    say "╰" + "─" * (w + 2) + "╯"
+
+## Lets the user choose with the arrow keys and returns the position of the choice.
+func menu(question: text, choices: [text]) -> int
+    say bold(question)
+    if not _is_terminal()
+        for i, c in choices
+            say "  {i + 1}. {c}"
+        return ask_int("> ", 1, choices.length()) - 1
+    var at = 0
+    hide_cursor()
+    while true
+        for i, c in choices
+            say if i == at then cyan("❯ " + c) else "  " + c
+        let k = _key()
+        if k == "up"
+            at = (at - 1) % choices.length()
+        else if k == "down" or k == "tab"
+            at = (at + 1) % choices.length()
+        else if k == "enter" or k.is_empty()
+            show_cursor()
+            return at
+        else if k == "escape"
+            show_cursor()
+            return -1
+        write("\e[{choices.length()}A")
+    return at
+
+## A progress bar: let p = console.progress(100); p.step()
+type Progress
+    total: int
+    label = ""
+    _done = 0
+    _shown = -1
+    func step(n: int = 1) = me.set(my._done + n)
+    func set(value: int)
+        my._done = min(value, my.total)
+        let percent = if my.total == 0 then 100 else my._done * 100 // my.total
+        if percent == my._shown
+            return
+        my._shown = percent
+        let w = 30
+        let full = percent * w // 100
+        if _is_terminal()
+            write("\r{my.label} {green("█" * full)}{gray("░" * (w - full))} {percent:3}%")
+            if my._done >= my.total
+                write("\n")
+        else if my._done >= my.total
+            say "{my.label} done"
+func progress(total: int, label: text = "") -> Progress = Progress(total, label)

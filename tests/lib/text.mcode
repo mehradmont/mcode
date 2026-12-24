@@ -1,0 +1,135 @@
+# time, jalali, regex, crypto, password, jwt, csv, xml
+use time
+use jalali
+use regex
+use crypto
+use password
+use jwt
+use csv
+use xml
+use files
+use path
+
+test "time"
+    let t = time.date(2024, 2, 28, 22, 30, 5)
+    assert t.weekday() == 3 and t.day_name() == "Wednesday" and t.month_name() == "February"
+    assert t.add(days: 2).date_text() == "2024-03-01" and t.add(hours: 2).day == 29
+    assert t.format("dddd, d MMMM yyyy 'at' hh:mm tt") == "Wednesday, 28 February 2024 at 10:30 PM"
+    assert time.date(2024, 1, 31).add_months(1).date_text() == "2024-02-29" and time.date(2024, 5, 1).add_months(-5).date_text() == "2023-12-01"
+    assert time.utc(1970, 1, 1).timestamp == 0 and time.utc(2000, 3, 1).timestamp == 951868800
+    let p = time.parse("2024-05-31T14:30:15Z")
+    assert p.timestamp == 1717165815 and time.parse("2024-05-31T14:30:15+03:30").timestamp == 1717165815 - 12600
+    assert p.iso() == "2024-05-31T14:30:15+00:00" and p.to_utc().hour == 14
+    let u = time.from_timestamp(1717165815.25, 0)
+    assert u.millisecond == 250 and u.format("ss.fff") == "15.250"
+    assert time.date(2024, 12, 31).day_of_year() == 366 and time.date(2021, 1, 3).week() == 53 and time.date(2024, 12, 30).week() == 1
+    assert time.date(2024, 3, 1) - time.date(2024, 2, 1) == 29 * 86400 and time.date(2024, 1, 1).days_until(time.date(2024, 12, 25)) == 359
+    for y in 1900..2100
+        for m in [1, 2, 3, 12]
+            let d = time.utc(y, m, 1)
+            let b = time.from_timestamp(d.timestamp, 0)
+            assert b.year == y and b.month == m and b.day == 1
+    assert time.duration_text(7505) == "2 hours 5 minutes" and time.duration_text(0.25) == "250 ms"
+    assert time.now().timestamp - time.timestamp() < 1 and time.measure(() -> time.sleep(0.02)) >= 0.019
+    assert time.now().add(minutes: -5).ago() == "5 minutes ago"
+    var bad = false
+    try
+        time.date(2023, 2, 29)
+    catch e
+        bad = e.kind == "time"
+    assert bad
+
+test "jalali"
+    assert jalali.from_gregorian(2024, 3, 20) == (1403, 1, 1) and jalali.from_gregorian(2025, 3, 20) == (1403, 12, 30)
+    assert jalali.from_gregorian(2025, 3, 21) == (1404, 1, 1) and jalali.from_gregorian(1979, 2, 11) == (1357, 11, 22)
+    assert jalali.to_gregorian(1403, 7, 5) == (2024, 9, 26) and jalali.from_gregorian(2026, 12, 24) == (1405, 10, 3)
+    assert jalali.is_leap(1403) and not jalali.is_leap(1404) and jalali.is_leap(1408) and jalali.is_leap(1399)
+    let d = jalali.date(1403, 7, 5)
+    assert d.day_name() == "پنجشنبه" and d.persian() == "پنجشنبه ۵ مهر ۱۴۰۳" and d.format() == "1403/07/05"
+    assert d.add_days(30).format() == "1403/08/05" and jalali.date(1403, 6, 31).add_months(1).format() == "1403/07/30"
+    assert jalali.parse("۱۴۰۲/۱۲/۲۹").to_datetime().date_text() == "2024-03-19"
+    for y in 1300..1500
+        for m in [1, 6, 7, 12]
+            let (a, b, c) = jalali.to_gregorian(y, m, 29)
+            assert jalali.from_gregorian(a, b, c) == (y, m, 29)
+    assert jalali.english_digits("۱۲ab٣") == "12ab3"
+
+test "regex"
+    assert regex.test("^h.*o$", "hello") and not regex.test("^x", "hello")
+    assert regex.texts("\\d+", "a1 b22 c333") == ["1", "22", "333"]
+    assert regex.replace("(\\w+)@(\\w+)", "ali@home sara@work", "$2:$1") == "home:ali work:sara"
+    assert regex.split("[,;]\\s*", "a, b;c") == ["a", "b", "c"]
+    let m = regex.find('(?<year>\d{4})-(?<month>\d\d)', "on 2024-05 ok")
+    assert m != none and m!.named("year") == "2024" and m!.group(2) == "05" and m!.start == 3 and m!.stop == 10
+    assert regex.fits("[a-z]+", "abc") and not regex.fits("[a-z]+", "abc1")
+    assert regex.find("سلا", "الف سلام")!.start == 4
+    assert regex.compile("HELLO", ignore_case: true).test("say hello")
+    assert regex.texts('a{2,3}', "a aa aaa aaaa") == ["aa", "aaa", "aaa"] and regex.texts("<.+?>", "<a><b>") == ["<a>", "<b>"]
+    assert regex.texts("\\b\\w", "one two") == ["o", "t"] and regex.texts("(?<=\\$)\\d+", "$5 6 $70") == ["5", "70"]
+    assert regex.texts("\\w+(?=!)", "hey! you wow!") == ["hey", "wow"] and regex.texts("q(?!u)", "qu qa") == ["q"]
+    assert regex.test("^(a+)+$", "aaaaaaaaaaaaaaaaaaaa") and regex.test("(\\w)\\1", "book") and not regex.test("(\\w)\\1", "boks")
+    assert regex.test("^(?:a|ab)(?:c|bcd)$", "abcd") and regex.compile("^b", multiline: true).test("a\nb")
+    assert regex.replace("x*", "abc", "-") == "-a-b-c-" and regex.escape("a.b*") == "a\\.b\\*"
+    assert regex.texts("(a|b)*c", "ababc c") == ["ababc", "c"] and regex.texts("[^a-c\\s]+", "abc def") == ["def"]
+    assert regex.compile("\\d+").replace_with("1 2 3", m -> text(int(m.value) * 2)) == "2 4 6"
+    assert regex.fits("[\\w.]+@[\\w.]+\\.\\w+", "a.b@site.co.uk") and regex.texts('(?:ab){2}', "ababab") == ["abab"]
+    var why = ""
+    try
+        regex.test("(a", "a")
+    catch e
+        why = e.message
+    assert why == "invalid pattern: a ')' is missing"
+
+test "crypto"
+    assert crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert crypto.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert crypto.sha1("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d" and crypto.md5("hello") == "5d41402abc4b2a76b9719d911017c592"
+    assert crypto.sha512("abc").starts_with("ddaf35a193617abacc417349ae204131") and crypto.sha512("abc").ends_with("2a9ac94fa54ca49f")
+    assert crypto.md5("a" * 1000) == "cabe45dcc9ae5b66ba86600cca6b8ba8"
+    assert crypto.hmac("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert crypto.derive_key("password", bytes("salt"), 2).to_hex() == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    let c = crypto.encrypt("راز بزرگ", "pw")
+    assert crypto.decrypt(c, "pw") == "راز بزرگ" and c != crypto.encrypt("راز بزرگ", "pw")
+    var ok = false
+    try
+        crypto.decrypt(c, "wrong")
+    catch e
+        ok = e.kind == "crypto"
+    assert ok and crypto.token().length() == 43
+
+test "password and jwt"
+    let h = password.hash("secret", rounds: 1000)
+    assert password.verify("secret", h) and not password.verify("Secret", h) and not password.verify("x", "rubbish")
+    assert password.create(20).length() == 20 and password.strength("abc") == 0 and password.strength("Tr0ub4dor&3xyz") == 4
+    let t = jwt.create({"user": 7}, "key")
+    assert jwt.verify(t, "key").user == 7 and jwt.verify(t, "other") == none and jwt.verify(t + "x", "key") == none
+    assert jwt.verify(jwt.create({"user": 7}, "key", valid_for: -5), "key") == none
+    # a token made elsewhere
+    assert jwt.verify("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "your-256-bit-secret").name == "John Doe"
+
+test "csv"
+    let r = csv.parse("a,b\r\n1,\"x, \"\"y\"\"\"\n\n,\n\"multi\nline\",2")
+    assert r == [["a", "b"], ["1", "x, \"y\""], ["", ""], ["multi\nline", "2"]]
+    assert csv.parse(csv.write(r)) == r
+    let recs = csv.parse_records("name,age\nAli,30\nSara,25")
+    assert recs[1]["name"] == "Sara" and csv.write_records(recs) == "name,age\r\nAli,30\r\nSara,25\r\n"
+    assert csv.write([[1, 2], [3, 4]], ";") == "1;2\r\n3;4\r\n"
+    let f = path.join(files.temp(), "mcode-t.csv")
+    csv.save(f, [["نام", "x"]])
+    assert csv.read(f) == [["نام", "x"]]
+    files.delete(f)
+
+test "xml"
+    let d = xml.parse("<?xml version='1.0'?><!-- c --><shop name=\"A &amp; B\"><item id='1'>Tea &lt;3</item><item id='2'><![CDATA[<raw>]]></item><empty/></shop>")
+    assert d.name == "shop" and d.attribute("name") == "A & B" and d.children.length() == 3
+    assert d.all("item").map(i -> i.text) == ["Tea <3", "<raw>"] and d.text_of("empty") == "" and d.child("zz") == none
+    assert xml.parse(d.to_text()).find("item")[1].text == "<raw>"
+    let e = xml.element("a")
+    e.add("b", "x > y", {"k": "\""})
+    assert e.to_text() == "<a>\n  <b k=\"&quot;\">x &gt; y</b>\n</a>\n"
+    var why = ""
+    try
+        xml.parse("<a>\n<b></a>")
+    catch er
+        why = er.message
+    assert why == "invalid XML at line 2: <b> is closed by </a>"

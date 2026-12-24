@@ -1,0 +1,78 @@
+## Tables in CSV files (Excel can open them)
+
+extern func _read(p: text) -> text = "fs_read_text"
+extern func _write(p: text, t: text, app: bool) = "fs_write_text"
+
+## Reads CSV text into rows of cells.
+func parse(source: text, separator: text = ",") -> [[text]]
+    let rows: [[text]] = []
+    var row: [text] = []
+    var cell: [text] = []
+    var quoted = false
+    var any = false
+    let cs = source.chars()
+    var i = 0
+    while i < cs.length()
+        let c = cs[i]
+        if quoted
+            if c == "\""
+                if i + 1 < cs.length() and cs[i + 1] == "\""
+                    cell.add("\"")
+                    i += 1
+                else
+                    quoted = false
+            else
+                cell.add(c)
+        else if c == "\"" and cell.is_empty()
+            quoted = true
+            any = true
+        else if c == separator
+            row.add(cell.join(""))
+            cell = []
+            any = true
+        else if c == "\n" or c == "\r"
+            if any or not cell.is_empty()
+                row.add(cell.join(""))
+                rows.add(row)
+            row = []
+            cell = []
+            any = false
+        else
+            cell.add(c)
+        i += 1
+    if any or not cell.is_empty()
+        row.add(cell.join(""))
+        rows.add(row)
+    return rows
+## Reads CSV text whose first row holds the column names.
+func parse_records(source: text, separator: text = ",") -> [{text: text}]
+    let rows = parse(source, separator)
+    let out: [{text: text}] = []
+    for r in rows.drop(1)
+        let m: {text: text} = {}
+        for i, name in rows[0]
+            m[name] = r.get(i) or ""
+        out.add(m)
+    return out
+func _cell(c: text, separator: text) -> text
+    if separator in c or "\"" in c or "\n" in c or "\r" in c or c.trim() != c
+        return "\"" + c.replace("\"", "\"\"") + "\""
+    return c
+## Turns rows into CSV text. The cells can be of any type.
+func write<T>(rows: [[T]], separator: text = ",") -> text = [[_cell(text(c), separator) for c in r].join(separator) + "\r\n" for r in rows].join("")
+## Turns records into CSV text with a first row of column names.
+func write_records<T>(records: [{text: T}], separator: text = ",") -> text
+    let names: [text] = []
+    for r in records
+        for k in r.keys()
+            if k not in names
+                names.add(k)
+    let rows = [names]
+    for r in records
+        rows.add([if n in r then text(r[n]) else "" for n in names])
+    return write(rows, separator)
+func read(file: text, separator: text = ",") -> [[text]] = parse(_read(file), separator)
+func read_records(file: text, separator: text = ",") -> [{text: text}] = parse_records(_read(file), separator)
+## Saves rows to a file that Excel opens with the right letters.
+func save<T>(file: text, rows: [[T]], separator: text = ",") = _write(file, "\u{feff}" + write(rows, separator), false)
+func save_records<T>(file: text, records: [{text: T}], separator: text = ",") = _write(file, "\u{feff}" + write_records(records, separator), false)

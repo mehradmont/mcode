@@ -1,0 +1,90 @@
+## Loading pages and talking to web services
+use json
+use url
+use files
+
+extern func _http(method: text, address: text, headers: text, body: bytes, timeout: float, follow: bool) -> any = "net_http"
+
+type Response
+    ## The status number: 200 means everything went well.
+    status: int
+    headers: {text: text}
+    data: bytes
+    address: text
+    func ok() -> bool = my.status >= 200 and my.status < 300
+    ## The answer as text.
+    func text() -> text = text(my.data)
+    ## The answer read as JSON.
+    func json() -> any = json.parse(text(my.data))
+    ## A header, or "": r.header("content-type")
+    func header(name: text) -> text = my.headers.get(name.lower()) or ""
+    ## Fails when the status is not between 200 and 299.
+    func check() -> Response
+        if not me.ok()
+            fail error("{my.address} answered with status {my.status}", kind: "http")
+        return me
+
+## Sends any kind of request.
+func request(method: text, address: text, body: bytes = bytes(), headers: {text: text} = {}, timeout: float = 30.0, follow: bool = true) -> Response
+    for k, v in headers
+        if "\n" in k or "\n" in v or "\r" in v
+            fail error("a header cannot contain a line break", kind: "http")
+    var at = if "://" in address then address else "https://" + address
+    var how = method.upper()
+    var data = body
+    let hs = headers.copy()
+    var hops = 0
+    while true
+        let r = _once(how, at, data, hs, timeout)
+        let to = r.header("location")
+        if not follow or to.is_empty() or r.status not in [301, 302, 303, 307, 308]
+            return r
+        hops += 1
+        if hops > 10
+            fail error("{address} sends us around in circles", kind: "http")
+        let old = url.parse(at)
+        at = url.join(at, to)
+        if url.parse(at).host != old.host
+            # secrets stay with the site they were meant for
+            for k in hs.keys()
+                if k.lower() in ["authorization", "cookie"]
+                    hs.remove(k)
+        if r.status == 303 or (r.status < 303 and how == "POST")
+            how = if how == "HEAD" then "HEAD" else "GET"
+            data = bytes()
+    return Response(0, {}, bytes(), at)
+func _once(method: text, address: text, body: bytes, headers: {text: text}, timeout: float) -> Response
+    let r = _http(method, address, ["{k}: {v}" for k, v in headers].join("\r\n"), body, timeout, false)
+    let hs: {text: text} = {}
+    let raw: text = r.headers
+    let blocks = raw.replace("\r\n", "\n").trim().split("\n\n")
+    for l in blocks[-1].lines().drop(1)
+        let k = l.before(":").trim().lower()
+        hs[k] = if k in hs then hs[k] + "\n" + l.after(":").trim() else l.after(":").trim()
+    let data: bytes = r.body
+    return Response(int(r.status), hs, data, address)
+## Loads an address: say http.get("https://example.com").text()
+func get(address: text, headers: {text: text} = {}, query: {text: text} = {}, timeout: float = 30.0) -> Response
+    let a = if query.is_empty() then address else address + (if "?" in address then "&" else "?") + url.query(query)
+    return request("GET", a, headers: headers, timeout: timeout)
+## Sends any value as JSON.
+func post(address: text, value: any, headers: {text: text} = {}, timeout: float = 30.0) -> Response = _send("POST", address, value, headers, timeout)
+func put(address: text, value: any, headers: {text: text} = {}, timeout: float = 30.0) -> Response = _send("PUT", address, value, headers, timeout)
+func patch(address: text, value: any, headers: {text: text} = {}, timeout: float = 30.0) -> Response = _send("PATCH", address, value, headers, timeout)
+func delete(address: text, headers: {text: text} = {}, timeout: float = 30.0) -> Response = request("DELETE", address, headers: headers, timeout: timeout)
+func _send(method: text, address: text, value: any, headers: {text: text}, timeout: float) -> Response
+    let h = {"Content-Type": "application/json"}
+    h.add_all(headers)
+    return request(method, address, bytes(json.write(value)), h, timeout)
+## Sends fields like a form on a web page.
+func post_form(address: text, fields: {text: text}, headers: {text: text} = {}) -> Response
+    let h = {"Content-Type": "application/x-www-form-urlencoded"}
+    h.add_all(headers)
+    return request("POST", address, bytes(url.query(fields)), h)
+## Loads JSON directly.
+func get_json(address: text, headers: {text: text} = {}) -> any = get(address, headers).check().json()
+## Saves an address to a file and returns the size.
+func download(address: text, file: text) -> int
+    let r = get(address, timeout: 600.0).check()
+    files.write_bytes(file, r.data)
+    return r.data.length()

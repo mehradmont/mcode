@@ -1,0 +1,130 @@
+## Building web pages from code; text is made safe automatically
+
+extern func escape(value: text) -> text = "html_escape"
+
+## A finished piece of HTML.
+type Html
+    code: text
+    func to_html() -> Html = me
+    func to_text() -> text = my.code
+    func plus(other: Html) -> Html = Html(my.code + other.code)
+
+extend text
+    func to_html() -> Html = Html(escape(me))
+extend int
+    func to_html() -> Html = Html(text(me))
+extend float
+    func to_html() -> Html = Html(text(me))
+extend bool
+    func to_html() -> Html = Html(text(me))
+extern func _finished(value: any) -> bool = "mc_any_is_html"
+extend any
+    func to_html() -> Html
+        if _finished(me)
+            return Html(text(me))
+        if me is list
+            return Html([x.to_html().code for x in me].join(""))
+        return Html(if me == none then "" else escape(text(me)))
+extend<T> [T]
+    func to_html() -> Html = Html([x.to_html().code for x in me].join(""))
+
+## HTML code that is used as it is. Never use it with text from users.
+func raw(code: text) -> Html = Html(code)
+
+func _attrs(class: text, id: text, style: text, more: {text: text}) -> text
+    var out = ""
+    if not class.is_empty()
+        out += " class=\"{escape(class)}\""
+    if not id.is_empty()
+        out += " id=\"{escape(id)}\""
+    if not style.is_empty()
+        out += " style=\"{escape(style)}\""
+    for k, v in more
+        out += if v == "true" and k in ["checked", "disabled", "required", "selected", "autofocus", "readonly", "multiple", "defer", "async"] then " " + k else " {k}=\"{escape(v)}\""
+    return out
+let _alone = ["br", "hr", "img", "input", "link", "meta", "source", "col"]
+## Any element: html.tag("section", "Hello", class: "box")
+func tag(name: text, content, class: text = "", id: text = "", style: text = "", attributes: {text: text} = {}) -> Html
+    let a = "<" + name + _attrs(class, id, style, attributes) + ">"
+    return if name in _alone then Html(a) else Html(a + content.to_html().code + "</" + name + ">")
+
+func div(content, class: text = "", id: text = "", style: text = "", attributes: {text: text} = {}) -> Html = tag("div", content, class, id, style, attributes)
+func span(content, class: text = "", id: text = "", style: text = "") -> Html = tag("span", content, class, id, style)
+func p(content, class: text = "", id: text = "", style: text = "") -> Html = tag("p", content, class, id, style)
+func h1(content, class: text = "", id: text = "") -> Html = tag("h1", content, class, id)
+func h2(content, class: text = "", id: text = "") -> Html = tag("h2", content, class, id)
+func h3(content, class: text = "", id: text = "") -> Html = tag("h3", content, class, id)
+func strong(content) -> Html = tag("strong", content)
+func em(content) -> Html = tag("em", content)
+func code(content) -> Html = tag("code", content)
+func pre(content) -> Html = tag("pre", content)
+func section(content, class: text = "", id: text = "") -> Html = tag("section", content, class, id)
+func header(content, class: text = "") -> Html = tag("header", content, class)
+func main(content, class: text = "") -> Html = tag("main", content, class)
+func footer(content, class: text = "") -> Html = tag("footer", content, class)
+func nav(content, class: text = "") -> Html = tag("nav", content, class)
+func line_break() -> Html = Html("<br>")
+func line() -> Html = Html("<hr>")
+## A link: html.link("Home", "/")
+func link(content, to: text, class: text = "") -> Html = tag("a", content, class, attributes: {"href": to})
+func image(source: text, description: text = "", class: text = "", width: int = 0) -> Html
+    let a = {"src": source, "alt": description}
+    if width > 0
+        a["width"] = text(width)
+    return tag("img", "", class, attributes: a)
+## A list with bullets.
+func bullets<T>(items: [T], class: text = "") -> Html = tag("ul", [tag("li", i) for i in items], class)
+## A numbered list.
+func numbered<T>(items: [T], class: text = "") -> Html = tag("ol", [tag("li", i) for i in items], class)
+## A table from column names and rows.
+func table<T>(columns: [text], rows: [[T]], class: text = "") -> Html
+    let head = tag("thead", tag("tr", [tag("th", c) for c in columns]))
+    return tag("table", head + tag("tbody", [tag("tr", [tag("td", c) for c in r]) for r in rows]), class)
+
+## A form that is sent to an address.
+func form(content, action: text = "", method: text = "post", class: text = "", id: text = "") -> Html = tag("form", content, class, id, attributes: {"action": action, "method": method})
+func input(name: text, value: text = "", kind: text = "text", hint: text = "", required: bool = false, class: text = "") -> Html
+    let a = {"name": name, "type": kind}
+    if not value.is_empty()
+        a["value"] = value
+    if not hint.is_empty()
+        a["placeholder"] = hint
+    if required
+        a["required"] = "true"
+    return tag("input", "", class, attributes: a)
+func text_area(name: text, value: text = "", rows: int = 4, hint: text = "", class: text = "") -> Html = tag("textarea", value, class, attributes: {"name": name, "rows": text(rows), "placeholder": hint})
+func label(content, for_name: text = "") -> Html = tag("label", content, attributes: if for_name.is_empty() then {} else {"for": for_name})
+func button(content, class: text = "", id: text = "", on_click: text = "", kind: text = "submit") -> Html
+    let a = {"type": kind}
+    if not on_click.is_empty()
+        a["onclick"] = on_click
+    return tag("button", content, class, id, attributes: a)
+## A choice from a list: html.select("color", ["Red", "Blue"], selected: "Blue")
+func select(name: text, options: [text], selected: text = "", class: text = "") -> Html
+    return tag("select", [tag("option", o, attributes: if o == selected then {"value": o, "selected": "true"} else {"value": o}) for o in options], class, attributes: {"name": name})
+func checkbox(name: text, content: text, checked: bool = false) -> Html
+    let a = {"type": "checkbox", "name": name, "value": "yes"}
+    if checked
+        a["checked"] = "true"
+    return tag("label", tag("input", "", attributes: a) + raw(" ") + content.to_html())
+func script(source: text) -> Html = Html("<script>" + source.replace("</", "<\\/") + "</script>")
+func css(source: text) -> Html = Html("<style>" + source.replace("</", "<\\/") + "</style>")
+
+## A clean default look for pages.
+let default_style = """
+    :root { color-scheme: light dark; --bg: #f7f7fb; --card: #fff; --text: #1c1c28; --soft: #6b6b80; --line: #e3e3ee; --main: #5b4bdb; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #14141c; --card: #1e1e2a; --text: #ececf4; --soft: #9a9ab0; --line: #2e2e3e; --main: #8f82ff; } }
+    * { box-sizing: border-box; }
+    body { margin: 0 auto; padding: 2rem 1.2rem; max-width: 860px; background: var(--bg); color: var(--text); font: 16px/1.65 "Segoe UI", Vazirmatn, Tahoma, system-ui, sans-serif; }
+    h1, h2, h3 { line-height: 1.25; } a { color: var(--main); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1.2rem 1.4rem; margin: 1rem 0; }
+    button, .button { background: var(--main); color: #fff; border: 0; border-radius: 9px; padding: .55rem 1.1rem; font: inherit; cursor: pointer; text-decoration: none; display: inline-block; }
+    button:hover, .button:hover { filter: brightness(1.1); }
+    input, select, textarea { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: .5rem .7rem; }
+    table { border-collapse: collapse; width: 100%; } th, td { text-align: start; padding: .5rem .7rem; border-bottom: 1px solid var(--line); }
+    code, pre { font-family: Consolas, monospace; background: var(--line); border-radius: 6px; padding: .1rem .35rem; } pre { padding: 1rem; overflow: auto; }
+    """
+## A complete page: html.page("My site", [html.h1("Hello")])
+func page(title: text, content, style: text = default_style, language: text = "en", head: Html = Html("")) -> Html
+    let dir = if language in ["fa", "ar", "he", "ur"] then " dir=\"rtl\"" else ""
+    return Html("<!DOCTYPE html>\n<html lang=\"{escape(language)}\"{dir}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{escape(title)}</title>" + css(style).code + head.code + "</head><body>" + content.to_html().code + "</body></html>")

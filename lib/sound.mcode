@@ -1,0 +1,117 @@
+## Sound: play files, make tones, notes and effects
+
+extern func _play(file: text, loop: bool) -> bool = "snd_play"
+extern func _play_bytes(b: bytes, wait: bool) -> bool = "snd_play_bytes"
+extern func _stop() = "snd_stop"
+extern func _command(c: text) -> text = "snd_command"
+extern func _sin(x: float) -> float = "sin"
+extern func _exp(x: float) -> float = "exp"
+extern func _noise() -> float = "rnd_float"
+extern func _write(p: text, b: bytes, app: bool) = "fs_write"
+
+let _rate = 44100
+## A sound in memory. Values go from -1 to 1.
+type Sound
+    samples: [float]
+    _wav: bytes? = none
+    func seconds() -> float = my.samples.length() / _rate
+    ## Plays the sound beside the program.
+    func play()
+        _play_bytes(me.to_wav(), false)
+    ## Plays the sound and waits for its end.
+    func play_and_wait()
+        _play_bytes(me.to_wav(), true)
+    func volume(amount: float) -> Sound = Sound(my.samples.map(s -> s * amount))
+    ## This sound followed by another.
+    func then_play(next: Sound) -> Sound = Sound(my.samples + next.samples)
+    ## Both sounds at the same time.
+    func mix(other: Sound) -> Sound = Sound([(if i < my.samples.length() then my.samples[i] else 0.0) + (if i < other.samples.length() then other.samples[i] else 0.0) for i in 0..<max(my.samples.length(), other.samples.length())])
+    func to_wav() -> bytes
+        let have = my._wav
+        if have != none
+            return have
+        let n = my.samples.length() * 2
+        let b = bytes("RIFF")
+        func put(v: int, size: int)
+            for i in 0..<size
+                b.add(v >> (8 * i) & 255)
+        put(n + 36, 4)
+        b.extend_with(bytes("WAVEfmt "))
+        for v, s in [(16, 4), (1, 2), (1, 2), (_rate, 4), (_rate * 2, 4), (2, 2), (16, 2)]
+            put(v, s)
+        b.extend_with(bytes("data"))
+        put(n, 4)
+        for x in my.samples
+            put(round(clamp(x, -1.0, 1.0) * 32767), 2)
+        my._wav = b
+        return b
+    ## Saves as a .wav file.
+    func save(file: text) = _write(file, me.to_wav(), false)
+
+## A tone; shape is "sine", "square", "triangle", "saw" or "noise".
+func tone(pitch: float, seconds: float = 0.3, volume: float = 0.4, shape: text = "sine", slide_to: float = 0.0) -> Sound
+    let n = max(int(seconds * _rate), 1)
+    let out: [float] = []
+    out.reserve(n)
+    var at = 0.0
+    for i in 0..<n
+        let t = i / n
+        let f = if slide_to > 0 then pitch + (slide_to - pitch) * t else pitch
+        at += f / _rate
+        let p = at % 1
+        let v = match shape
+            "square" -> if p < 0.5 then 0.6 else -0.6
+            "saw" -> 2 * p - 1
+            "triangle" -> 4 * abs(p - 0.5) - 1
+            "noise" -> _noise() * 2 - 1
+            else -> _sin(6.283185307179586 * p)
+        # a soft start and end avoid clicks
+        let edge = min(min(i / (_rate * 0.005), (n - i) / (_rate * 0.02)), 1.0)
+        out.add(v * volume * edge)
+    return Sound(out)
+func silence(seconds: float) -> Sound = Sound(list_of(int(seconds * _rate), 0.0))
+## The pitch of a note such as "A4" (440), "C#5" or "Bb3".
+func pitch(note: text) -> float
+    let names = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    let n = names.get(note[0].upper())
+    if n == none
+        fail error("'{note}' is not a note", kind: "sound")
+    let shift = note.count("#") - note.drop(1).count("b")
+    let octave = note[-1].to_int() or 4
+    return 440.0 * 2.0 ** ((n + shift - 9) / 12 + octave - 4)
+## A melody: sound.melody("C4 E4 G4 - C5:2") where - is a pause and :2 makes a note twice as long.
+func melody(notes: text, beat: float = 0.25, shape: text = "triangle", volume: float = 0.4) -> Sound
+    let out: [float] = []
+    for w in notes.words()
+        let long = beat * (w.after(":").to_float() or 1.0)
+        let n = w.before(":")
+        out.add_all((if n == "-" then silence(long) else tone(pitch(n), long, volume, shape)).samples)
+    return Sound(out)
+## Ready effects for games: "coin", "jump", "hit", "laser", "win", "lose", "click".
+func effect(name: text) -> Sound = match name
+    "coin" -> tone(988, 0.07, 0.3, "square").then_play(tone(1319, 0.2, 0.3, "square"))
+    "jump" -> tone(280, 0.18, 0.35, "square", slide_to: 700)
+    "hit" -> tone(200, 0.15, 0.5, "noise")
+    "laser" -> tone(1400, 0.2, 0.3, "saw", slide_to: 180)
+    "win" -> melody("C5 E5 G5 C6:2", 0.12, "square", 0.3)
+    "lose" -> melody("G4 E4 C4:3", 0.2, "triangle", 0.4)
+    else -> tone(900, 0.03, 0.3, "square")
+
+## Plays a .wav file beside the program.
+func play(file: text, loop: bool = false)
+    if file.lower().ends_with(".wav")
+        if not _play(file, loop)
+            fail error("cannot play '{file}'", kind: "sound")
+    else
+        stop_music()
+        _command("open \"{file}\" type mpegvideo alias mcodemusic")
+        _command("play mcodemusic" + (if loop then " repeat" else ""))
+## Stops all sounds.
+func stop()
+    _stop()
+    stop_music()
+func stop_music()
+    try
+        _command("close mcodemusic")
+    catch
+        return

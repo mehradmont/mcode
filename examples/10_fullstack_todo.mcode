@@ -1,0 +1,51 @@
+# A complete web application in one file: database, server and an interactive
+# page - without JavaScript. Open http://localhost:8080 after the start.
+use web
+use live
+use html
+use database
+
+let db = database.open("todo.db")
+db.table("todos", "id integer primary key, title text, done int default 0")
+
+let style = """
+    body { font: 17px/1.6 system-ui, sans-serif; background: #f4f4fb; color: #222; margin: 0 }
+    .card { max-width: 520px; margin: 60px auto; background: #fff; border-radius: 18px; padding: 28px 32px; box-shadow: 0 10px 40px #5b4bdb22 }
+    h1 { margin: 0 0 16px; color: #5b4bdb }
+    input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 12px 14px; border: 1px solid #d8d8e6; border-radius: 10px }
+    .row { display: flex; align-items: center; gap: 10px; padding: 10px 4px; border-bottom: 1px solid #eee }
+    .row span { flex: 1 } .done { opacity: .45; text-decoration: line-through }
+    button { font: inherit; border: 0; background: none; cursor: pointer; color: #ef6c57 }
+    .tabs button { color: #5b4bdb; padding: 6px 10px; border-radius: 8px } .tabs .on { background: #ecebfb }
+    """
+
+func todo_page(ui: live.Page) -> () -> html.Html
+    # these variables belong to one visitor
+    var show = "all"
+
+    func row(t: any) -> html.Html
+        let id = int(t.id)
+        let done = t.done == 1
+        return html.div([
+            ui.checkbox("", done, on -> db.run("update todos set done = ? where id = ?", [if on then 1 else 0, id])),
+            html.span(t.title, class: if done then "done" else ""),
+            ui.button("remove", () -> db.delete("todos", "id = ?", [id]))], class: "row")
+
+    func build() -> html.Html
+        let todos = db.all("todos", order: "done, id").filter(t -> show == "all" or (t.done == 1) == (show == "done"))
+        let tabs = ["all", "open", "done"].map(name -> ui.button(name, () -> show = name, class: if show == name then "on" else ""))
+        return html.div([
+            html.h1("My todos"),
+            ui.enter(add_todo, hint: "What needs to be done? Press Enter"),
+            html.div(tabs, class: "tabs"),
+            html.div(todos.map(t -> row(t))),
+            html.p("{db.value("select count(*) from todos where done = 0")} open")], class: "card")
+    return build
+
+func add_todo(title: text)
+    if title.trim() != ""
+        db.insert("todos", {"title": title.trim()})
+
+let app = web.app()
+live.page(app, "/", "Todos", todo_page, style)
+app.run(8080)

@@ -1,0 +1,127 @@
+## ZIP archives: create, list and unpack
+use files
+use path
+use compress
+use time
+
+extern func _crc(b: bytes) -> int = "ck_crc32"
+func _put(out: bytes, n: int, size: int)
+    for i in 0..<size
+        out.add(n >> (8 * i) & 255)
+func _get(b: bytes, at: int, size: int) -> int
+    var r = 0
+    for i in 0..<size
+        r += b[at + i] << (8 * i)
+    return r
+
+type Entry
+    name: text
+    size: int
+    _packed: int
+    _method: int
+    _at: int
+    _crc: int
+    func is_folder() -> bool = my.name.ends_with("/")
+
+## An archive that is being built.
+type Builder
+    _data = bytes()
+    _list = bytes()
+    _count = 0
+    ## Adds a file from memory.
+    func add(name: text, content) -> Builder
+        let data = bytes(content)
+        let packed = compress.deflate(data)
+        let small = packed.length() < data.length()
+        let body = if small then packed else data
+        let n = bytes(name.replace("\\", "/"))
+        let t = time.now()
+        let start = my._data.length()
+        let head = bytes()
+        for v, s in [(20, 2), (0x800, 2), (if small then 8 else 0, 2), (t.hour << 11 | t.minute << 5 | t.second // 2, 2), ((t.year - 1980) << 9 | t.month << 5 | t.day, 2), (_crc(data), 4), (body.length(), 4), (data.length(), 4), (n.length(), 2), (0, 2)]
+            _put(head, v, s)
+        _put(my._data, 0x04034b50, 4)
+        my._data.extend_with(head)
+        my._data.extend_with(n)
+        my._data.extend_with(body)
+        _put(my._list, 0x02014b50, 4)
+        _put(my._list, 20, 2)
+        my._list.extend_with(head)
+        for v, s in [(0, 2), (0, 2), (0, 2), (0, 4), (start, 4)]
+            _put(my._list, v, s)
+        my._list.extend_with(n)
+        my._count += 1
+        return me
+    ## Adds a file or a whole folder from the disk.
+    func add_file(file: text, name: text = "") -> Builder
+        let n = if name.is_empty() then path.name(file) else name
+        if files.is_folder(file)
+            for f in files.list(file)
+                me.add_file(path.join(file, f), n + "/" + f)
+        else
+            me.add(n, files.read_bytes(file))
+        return me
+    func to_bytes() -> bytes
+        let out = my._data.plus(my._list)
+        _put(out, 0x06054b50, 4)
+        for v, s in [(0, 2), (0, 2), (my._count, 2), (my._count, 2), (my._list.length(), 4), (my._data.length(), 4), (0, 2)]
+            _put(out, v, s)
+        return out
+    func save(file: text) = files.write_bytes(file, me.to_bytes())
+func new() -> Builder = Builder()
+## Packs files and folders into an archive: zip.create("all.zip", ["photos", "a.txt"])
+func create(archive: text, items: [text])
+    let b = new()
+    for i in items
+        b.add_file(i)
+    b.save(archive)
+
+type Archive
+    _data: bytes
+    entries: [Entry]
+    func names() -> [text] = my.entries.map(e -> e.name)
+    func has(name: text) -> bool = my.entries.any(e -> e.name == name)
+    ## The content of one file.
+    func read_bytes(name: text) -> bytes
+        let e = my.entries.find_where(x -> x.name == name)
+        if e == none
+            fail error("the archive has no '{name}'", kind: "zip")
+        let at = e._at + 30 + _get(my._data, e._at + 26, 2) + _get(my._data, e._at + 28, 2)
+        let body = my._data.slice(at, at + e._packed)
+        if e._method != 0 and e._method != 8
+            fail error("'{name}' is packed in a way that is not supported", kind: "zip")
+        let out = if e._method == 0 then body else if e.size == 0 then bytes() else compress.inflate(body)
+        if _crc(out) != e._crc
+            fail error("'{name}' is damaged", kind: "zip")
+        return out
+    func read(name: text) -> text = text(me.read_bytes(name))
+    ## Unpacks everything into a folder.
+    func extract(folder: text)
+        for e in my.entries
+            # names must not lead out of the folder
+            if path.is_absolute(e.name) or ".." in path.parts(e.name) or ":" in e.name
+                fail error("the archive holds the unsafe name '{e.name}'", kind: "zip")
+            let f = path.join(folder, e.name)
+            if e.is_folder()
+                files.create_folder(f)
+            else
+                files.create_folder(path.folder(f))
+                files.write_bytes(f, me.read_bytes(e.name))
+func open_bytes(data: bytes) -> Archive
+    var end = data.length() - 22
+    while end >= 0 and _get(data, end, 4) != 0x06054b50
+        end -= 1
+    if end < 0
+        fail error("this is not a zip archive", kind: "zip")
+    var at = _get(data, end + 16, 4)
+    let es: [Entry] = []
+    repeat _get(data, end + 10, 2)
+        if _get(data, at, 4) != 0x02014b50
+            fail error("the archive is damaged", kind: "zip")
+        let n = _get(data, at + 28, 2)
+        es.add(Entry(text(data.slice(at + 46, at + 46 + n)), _get(data, at + 24, 4), _get(data, at + 20, 4), _get(data, at + 10, 2), _get(data, at + 42, 4), _get(data, at + 16, 4)))
+        at += 46 + n + _get(data, at + 30, 2) + _get(data, at + 32, 2)
+    return Archive(data, es)
+func open(archive: text) -> Archive = open_bytes(files.read_bytes(archive))
+## Unpacks an archive into a folder.
+func extract(archive: text, folder: text) = open(archive).extract(folder)

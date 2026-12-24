@@ -1,0 +1,19 @@
+# A web page as a desktop program with its own window
+use web
+use live
+use html
+use desktop
+use system
+
+func dashboard(ui: live.Page) -> () -> html.Html
+    var celsius = "20"
+    return () -> html.div([
+        html.h1("My desktop app"),
+        html.p("This window is drawn with HTML and CSS, the work is done by Mcode."),
+        html.p(["Celsius: ", ui.input(celsius, v -> celsius = v)]),
+        html.h2(if celsius.to_float() == none then "please type a number" else "{(celsius.to_float() or 0.0) * 1.8 + 32:.1} °F"),
+        html.p("Memory in use: {system.used_memory() // 1048576} MB")])
+
+let app = web.app()
+live.page(app, "/", "My desktop app", dashboard)
+desktop.run(app, "My desktop app", 760, 520)

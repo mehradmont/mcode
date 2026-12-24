@@ -1,0 +1,29 @@
+# NAME - a web application with a database and an interactive page
+# Start it and open http://localhost:8080
+use web
+use live
+use html
+use database
+
+let db = database.open("data.db")
+db.table("messages", "id integer primary key, name text, message text")
+
+func guest_book(ui: live.Page) -> () -> html.Html
+    # these variables belong to one visitor
+    var name = ""
+
+    func send(message: text)
+        if message.trim() != ""
+            db.insert("messages", {"name": if name == "" then "someone" else name, "message": message})
+
+    return () -> html.div([
+        html.h1("NAME"),
+        html.p(["Your name: ", ui.input(name, v -> name = v)]),
+        html.p(ui.enter(send, hint: "Write a message and press Enter")),
+        html.div([html.p([html.strong(m.name), ": ", text(m.message)]) for m in db.all("messages", order: "id desc")])])
+
+let app = web.app()
+live.page(app, "/", "NAME", guest_book)
+# other programs get the same data as JSON
+app.get("/api/messages", _ -> db.all("messages"))
+app.run(8080)

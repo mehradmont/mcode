@@ -1,0 +1,96 @@
+## Networks of points: shortest paths, order, connections
+use collections
+
+type Graph
+    _next: {text: {text: float}} = {}
+    ## Does every connection work in both directions?
+    both_ways = true
+    func add_point(name: text)
+        if name not in my._next
+            my._next[name] = {}
+    ## Connects two points; the length counts for shortest paths.
+    func connect(from: text, to: text, length: float = 1.0) -> Graph
+        me.add_point(from)
+        me.add_point(to)
+        my._next[from][to] = length
+        if my.both_ways
+            my._next[to][from] = length
+        return me
+    func points() -> [text] = my._next.keys()
+    func neighbours(name: text) -> [text] = if name in my._next then my._next[name].keys() else []
+    ## The shortest path and its length, or none.
+    func shortest(from: text, to: text) -> ([text], float)?
+        let dist = {from: 0.0}
+        let back: {text: text} = {}
+        let q: collections.PriorityQueue<text> = collections.PriorityQueue()
+        q.add(from, 0)
+        while true
+            let p = q.take_pair()
+            if p == none
+                return none
+            let (d, at) = p
+            if at == to
+                break
+            if d > dist[at]
+                continue
+            for n, l in my._next.get_or(at, {})
+                let k = d + l
+                if n not in dist or k < dist[n]
+                    dist[n] = k
+                    back[n] = at
+                    q.add(n, k)
+        let path = [to]
+        while path[-1] != from
+            path.add(back[path[-1]])
+        return (path.reverse(), dist[to])
+    ## All points that can be reached, nearest first.
+    func reachable(from: text) -> [text]
+        let seen = {from}
+        let out = [from]
+        var i = 0
+        while i < out.length()
+            for n in me.neighbours(out[i])
+                if n not in seen
+                    seen.add(n)
+                    out.add(n)
+            i += 1
+        return out
+    ## Groups of points that are connected.
+    func groups() -> [[text]]
+        let seen: {text} = {}
+        let out: [[text]] = []
+        for p in me.points()
+            if p not in seen
+                let g = me.reachable(p)
+                seen.add_all(g)
+                out.add(g)
+        return out
+    ## An order in which every point comes after those that lead to it.
+    ## Fails when points depend on each other in a circle.
+    func order() -> [text]
+        let n = {p: 0 for p in me.points()}
+        for p in me.points()
+            for q in me.neighbours(p)
+                n[q] += 1
+        let ready = [p for p in me.points() if n[p] == 0]
+        var i = 0
+        while i < ready.length()
+            for q in me.neighbours(ready[i])
+                n[q] -= 1
+                if n[q] == 0
+                    ready.add(q)
+            i += 1
+        if ready.length() < n.length()
+            fail error("the points depend on each other in a circle", kind: "graph")
+        return ready
+    ## The cheapest connections that keep everything together.
+    func skeleton() -> [(text, text, float)]
+        let edges: [(text, text, float)] = []
+        for a, m in my._next
+            for b, l in m
+                if a < b or not my.both_ways
+                    edges.add((a, b, l))
+        let g = collections.Groups()
+        let id = {p: g.add() for p in me.points()}
+        return edges.sort_by(e -> e.2).filter(e -> g.join(id[e.0], id[e.1]))
+func new(both_ways: bool = true) -> Graph = Graph({}, both_ways)

@@ -1,0 +1,24 @@
+## Converts lengths, weights, temperatures, speeds, sizes and more
+
+let _tables: [{text: float}] = [
+    {"m": 1.0, "km": 1000.0, "cm": 0.01, "mm": 0.001, "um": 0.000001, "inch": 0.0254, "ft": 0.3048, "yard": 0.9144, "mile": 1609.344, "nautical mile": 1852.0},
+    {"kg": 1.0, "g": 0.001, "mg": 0.000001, "ton": 1000.0, "lb": 0.45359237, "ounce": 0.028349523125, "mesghal": 0.0046083, "sir": 0.075},
+    {"s": 1.0, "ms": 0.001, "min": 60.0, "h": 3600.0, "day": 86400.0, "week": 604800.0, "year": 31557600.0},
+    {"m/s": 1.0, "km/h": 0.2777777777777778, "mph": 0.44704, "knot": 0.5144444444444445},
+    {"m2": 1.0, "km2": 1000000.0, "cm2": 0.0001, "hectare": 10000.0, "acre": 4046.8564224, "ft2": 0.09290304},
+    {"l": 1.0, "ml": 0.001, "m3": 1000.0, "gallon": 3.785411784, "cup": 0.2365882365, "ft3": 28.316846592},
+    {"B": 1.0, "KB": 1024.0, "MB": 1048576.0, "GB": 1073741824.0, "TB": 1099511627776.0, "bit": 0.125},
+    {"J": 1.0, "kJ": 1000.0, "cal": 4.184, "kcal": 4184.0, "kWh": 3600000.0},
+    {"Pa": 1.0, "kPa": 1000.0, "bar": 100000.0, "psi": 6894.757293168, "atm": 101325.0},
+    {"degree": 1.0, "radian": 57.29577951308232, "turn": 360.0}]
+## Converts a value: units.convert(5, "km", "mile") or units.convert(30, "C", "F")
+func convert(value: float, from: text, to: text) -> float
+    if from in ["C", "F", "K"] and to in ["C", "F", "K"]
+        let c = if from == "C" then value else if from == "F" then (value - 32) / 1.8 else value - 273.15
+        return if to == "C" then c else if to == "F" then c * 1.8 + 32 else c + 273.15
+    for t in _tables
+        if from in t and to in t
+            return value * t[from] / t[to]
+    fail error("cannot convert '{from}' to '{to}'", kind: "units")
+## All known units, in groups that can be converted into each other.
+func all() -> [[text]] = _tables.map(t -> t.keys()) + [["C", "F", "K"]]

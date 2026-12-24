@@ -1,0 +1,221 @@
+## Whole numbers of any size
+
+let _base = 1000000000
+
+type BigInt
+    _negative = false
+    # groups of nine digits, the lowest first
+    _digits: [int] = []
+    func _trim() -> BigInt
+        while not my._digits.is_empty() and my._digits[-1] == 0
+            my._digits.pop()
+        if my._digits.is_empty()
+            my._negative = false
+        return me
+    func is_zero() -> bool = my._digits.is_empty()
+    func is_negative() -> bool = my._negative
+    func negate() -> BigInt = BigInt(not my._negative, my._digits.copy())._trim()
+    func abs() -> BigInt = BigInt(false, my._digits)
+    func compare(o: BigInt) -> int
+        if my._negative != o._negative
+            return if my._negative then -1 else 1
+        let c = _compare(my._digits, o._digits)
+        return if my._negative then -c else c
+    func equals(o: BigInt) -> bool = me.compare(o) == 0
+    func plus(o: BigInt) -> BigInt
+        if my._negative == o._negative
+            return BigInt(my._negative, _add(my._digits, o._digits))._trim()
+        let c = _compare(my._digits, o._digits)
+        if c == 0
+            return BigInt()
+        return if c > 0 then BigInt(my._negative, _sub(my._digits, o._digits))._trim() else BigInt(o._negative, _sub(o._digits, my._digits))._trim()
+    func minus(o: BigInt) -> BigInt = me.plus(o.negate())
+    func times(o: BigInt) -> BigInt
+        let a = my._digits
+        let b = o._digits
+        let r = list_of(a.length() + b.length() + 1, 0)
+        for i in 0..<a.length()
+            var carry = 0
+            let x = a[i]
+            for j in 0..<b.length()
+                let v = r[i + j] + x * b[j] + carry
+                carry = v // _base
+                r[i + j] = v - carry * _base
+            var k = i + b.length()
+            while carry > 0
+                let v = r[k] + carry
+                carry = v // _base
+                r[k] = v - carry * _base
+                k += 1
+        return BigInt(my._negative != o._negative, r)._trim()
+    ## The quotient (rounded down) and the rest.
+    func divide(o: BigInt) -> (BigInt, BigInt)
+        if o.is_zero()
+            fail error("cannot divide by zero", kind: "math")
+        var (q, r) = _div(my._digits, o._digits)
+        let a = BigInt(my._negative != o._negative, q)._trim()
+        let b = BigInt(my._negative, r)._trim()
+        if not b.is_zero() and b._negative != o._negative
+            return (a - of(1), b + o)
+        return (a, b)
+    func div(o: BigInt) -> BigInt = me.divide(o).0
+    func mod(o: BigInt) -> BigInt = me.divide(o).1
+    func power(n: int) -> BigInt
+        if n < 0
+            fail error("the exponent must not be negative", kind: "math")
+        var r = of(1)
+        var b = me
+        var e = n
+        while e > 0
+            if e % 2 == 1
+                r = r * b
+            e = e // 2
+            if e > 0
+                b = b * b
+        return r
+    ## This number to the power of e, modulo m.
+    func power_mod(e: BigInt, m: BigInt) -> BigInt
+        var r = of(1)
+        var b = me.mod(m)
+        var n = e
+        let two = of(2)
+        while not n.is_zero()
+            let (q, k) = n.divide(two)
+            if not k.is_zero()
+                r = (r * b).mod(m)
+            b = (b * b).mod(m)
+            n = q
+        return r
+    func gcd(o: BigInt) -> BigInt
+        var a = me.abs()
+        var b = o.abs()
+        while not b.is_zero()
+            a, b = b, a.mod(b)
+        return a
+    func to_text() -> text
+        if my._digits.is_empty()
+            return "0"
+        let out = [text(my._digits[-1])]
+        for i in my._digits.length() - 2..0 by -1
+            out.add(text(my._digits[i]).pad_left(9, "0"))
+        return (if my._negative then "-" else "") + out.join("")
+    func to_int() -> int = int(me.to_text())
+    func to_float() -> float = float(me.to_text())
+
+func _compare(a: [int], b: [int]) -> int
+    if a.length() != b.length()
+        return if a.length() < b.length() then -1 else 1
+    for i in a.length() - 1..0 by -1
+        if a[i] != b[i]
+            return if a[i] < b[i] then -1 else 1
+    return 0
+func _add(a: [int], b: [int]) -> [int]
+    let out: [int] = []
+    var carry = 0
+    for i in 0..<max(a.length(), b.length())
+        let v = (if i < a.length() then a[i] else 0) + (if i < b.length() then b[i] else 0) + carry
+        carry = if v >= _base then 1 else 0
+        out.add(v - carry * _base)
+    if carry > 0
+        out.add(carry)
+    return out
+func _sub(a: [int], b: [int]) -> [int]
+    let out: [int] = []
+    var borrow = 0
+    for i in 0..<a.length()
+        var v = a[i] - borrow - (if i < b.length() then b[i] else 0)
+        borrow = if v < 0 then 1 else 0
+        out.add(v + borrow * _base)
+    return out
+func _small(a: [int], k: int) -> [int]
+    let out: [int] = []
+    var carry = 0
+    for x in a
+        let v = x * k + carry
+        carry = v // _base
+        out.add(v - carry * _base)
+    if carry > 0
+        out.add(carry)
+    return out
+# long division with estimated digits (Knuth)
+func _div(a: [int], b: [int]) -> ([int], [int])
+    if _compare(a, b) < 0
+        return ([], a.copy())
+    if b.length() == 1
+        let q = list_of(a.length(), 0)
+        var r = 0
+        for i in a.length() - 1..0 by -1
+            let v = r * _base + a[i]
+            q[i] = v // b[0]
+            r = v % b[0]
+        return (q, [r])
+    let k = _base // (b[-1] + 1)
+    let u = _small(a, k)
+    let v = _small(b, k)
+    let n = v.length()
+    while u.length() <= a.length()
+        u.add(0)
+    let q = list_of(u.length() - n, 0)
+    for j in u.length() - n - 1..0 by -1
+        let top = u[j + n] * _base + u[j + n - 1]
+        var d = top // v[n - 1]
+        var r = top - d * v[n - 1]
+        while d >= _base or (r < _base and d * v[n - 2] > r * _base + u[j + n - 2])
+            d -= 1
+            r += v[n - 1]
+            if r >= _base
+                break
+        var borrow = 0
+        var carry = 0
+        for i in 0..<n
+            let p = d * v[i] + carry
+            carry = p // _base
+            var t = u[j + i] - (p - carry * _base) - borrow
+            borrow = if t < 0 then 1 else 0
+            u[j + i] = t + borrow * _base
+        var t = u[j + n] - carry - borrow
+        u[j + n] = t
+        if t < 0
+            d -= 1
+            carry = 0
+            for i in 0..<n
+                let s = u[j + i] + v[i] + carry
+                carry = if s >= _base then 1 else 0
+                u[j + i] = s - carry * _base
+            u[j + n] += carry
+        q[j] = d
+    var rest = 0
+    let r = u.slice(0, n)
+    for i in n - 1..0 by -1
+        let x = rest * _base + r[i]
+        r[i] = x // k
+        rest = x % k
+    return (q, r)
+
+func of(value: int) -> BigInt
+    if value == -9223372036854775807 - 1
+        return parse("-9223372036854775808")
+    let d: [int] = []
+    var v = abs(value)
+    while v > 0
+        d.add(v % _base)
+        v = v // _base
+    return BigInt(value < 0, d)
+## Reads a number from text: bigint.parse("123456789012345678901234567890")
+func parse(source: text) -> BigInt
+    let t = source.trim().replace("_", "").replace(",", "")
+    let neg = t.starts_with("-")
+    let s = if neg or t.starts_with("+") then t.drop(1) else t
+    if s.is_empty() or not s.is_digit()
+        fail error("'{source}' is not a whole number", kind: "value")
+    let d: [int] = []
+    var end = s.length()
+    while end > 0
+        d.add(int(s.slice(max(end - 9, 0), end)))
+        end -= 9
+    return BigInt(neg, d)._trim()
+func factorial(n: int) -> BigInt
+    var r = of(1)
+    for i in 2..n
+        r = r * of(i)
+    return r

@@ -1,0 +1,15 @@
+type Node
+    left: Node?
+    right: Node?
+func make(d: int) -> Node
+    if d == 0
+        return Node()
+    return Node(make(d - 1), make(d - 1))
+func check(n: Node) -> int
+    if n.left == none
+        return 1
+    return 1 + check(n.left) + check(n.right!)
+total = 0
+repeat 60
+    total += check(make(16))
+say total

@@ -1,0 +1,57 @@
+## Compares texts and measures how similar words are
+
+## One line of a comparison: mark is " " (same), "-" (removed) or "+" (added).
+type Line
+    mark: text
+    value: text
+    func to_text() -> text = my.mark + " " + my.value
+## Compares two texts line by line.
+func lines(old: text, new: text) -> [Line] = compare(old.lines(), new.lines())
+func compare(a: [text], b: [text]) -> [Line]
+    let n = a.length()
+    let m = b.length()
+    var start = 0
+    while start < n and start < m and a[start] == b[start]
+        start += 1
+    # the longest common part of the rest
+    let w = m - start + 1
+    let t = list_of((n - start + 1) * w, 0)
+    for i in n - 1..start by -1
+        for j in m - 1..start by -1
+            let k = (i - start) * w + j - start
+            t[k] = if a[i] == b[j] then t[k + w + 1] + 1 else max(t[k + w], t[k + 1])
+    let out = [Line(" ", a[i]) for i in 0..<start]
+    var i = start
+    var j = start
+    while i < n or j < m
+        let k = (i - start) * w + j - start
+        if i < n and j < m and a[i] == b[j]
+            out.add(Line(" ", a[i]))
+            i += 1
+            j += 1
+        else if j >= m or (i < n and t[k + w] >= t[k + 1])
+            out.add(Line("-", a[i]))
+            i += 1
+        else
+            out.add(Line("+", b[j]))
+            j += 1
+    return out
+## How many letters must change to turn one word into the other.
+func distance(a: text, b: text) -> int
+    let x = a.chars()
+    let y = b.chars()
+    var row = [j for j in 0..y.length()]
+    for i in 0..<x.length()
+        let next = [i + 1]
+        for j in 0..<y.length()
+            next.add(min(min(next[j], row[j + 1]) + 1, row[j] + (if x[i] == y[j] then 0 else 1)))
+        row = next
+    return row[-1]
+## From 0 (different) to 1 (equal).
+func similarity(a: text, b: text) -> float
+    let n = max(a.length(), b.length())
+    return if n == 0 then 1.0 else 1 - distance(a, b) / n
+## The most similar word of a list, or none when nothing is close.
+func closest(word: text, words: [text], least: float = 0.5) -> text?
+    let best = words.max_by(w -> similarity(word.lower(), w.lower()))
+    return if best == none or similarity(word.lower(), best.lower()) < least then none else best

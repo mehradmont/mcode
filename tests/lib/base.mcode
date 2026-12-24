@@ -1,0 +1,157 @@
+# math, random, path, files, system, process, json, encoding, url, uuid
+use math
+use random
+use path
+use files
+use system
+use process
+use json
+use encoding
+use url
+use uuid
+
+test "math"
+    assert math.sqrt(16) == 4 and math.hypot(3, 4) == 5
+    assert math.is_close(math.sin(math.pi / 2), 1) and math.is_close(math.log(math.e), 1)
+    assert math.is_close(math.log(8, 2), 3) and math.log10(1000) == 3
+    assert math.gcd(12, 18) == 6 and math.lcm(4, 6) == 12 and math.factorial(5) == 120
+    assert math.primes(20) == [2, 3, 5, 7, 11, 13, 17, 19] and math.is_prime(97) and not math.is_prime(91)
+    assert math.factors(360) == [2, 2, 2, 3, 3, 5] and math.fibonacci(10) == 55
+    assert math.combinations(5, 2) == 10 and math.permutations(5, 2) == 20
+    assert math.is_close(math.degrees(math.pi), 180) and math.sign(-3) == -1
+    assert math.is_close(math.integrate(x -> x * x, 0, 3), 9)
+    assert math.is_close(math.solve(x -> x * x - 2, 0, 2), math.sqrt(2))
+    assert abs(math.derivative(x -> x * x, 3) - 6) < 0.001
+    assert math.infinity > 1e300 and math.map_range(5, 0, 10, 0, 100) == 50
+    var ok = false
+    try
+        math.sqrt(-1)
+    catch e
+        ok = e.kind == "math"
+    assert ok
+
+test "random"
+    random.seed(5)
+    let a = [random.int(1, 6) for _ in 1..1000]
+    random.seed(5)
+    assert a == [random.int(1, 6) for _ in 1..1000]
+    assert a.min() == 1 and a.max() == 6 and a.average() > 3.2 and a.average() < 3.8
+    let s = random.shuffle([1, 2, 3, 4, 5, 6, 7, 8])
+    assert s.sort() == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert random.pick(["a"]) == "a" and random.sample([1, 2, 3], 2).length() == 2
+    assert random.text(12).length() == 12 and random.number() < 1
+    let n = [random.normal(10, 2) for _ in 1..5000]
+    assert abs(n.average() - 10) < 0.2
+    assert random.weighted(["x", "y"], [0.0, 1.0]) == "y"
+    assert random.float(2, 3) >= 2 and random.color().length() == 7
+
+test "path"
+    let s = path.separator
+    assert path.join("a", "b", "c.txt") == "a{s}b{s}c.txt"
+    let p = path.join("a", "b.tar.gz")
+    assert path.name(p) == "b.tar.gz" and path.stem(p) == "b.tar" and path.extension(p) == ".gz" and path.folder(p) == "a"
+    assert path.with_extension("x/y.txt", "md") == "x/y.md"
+    assert path.normalize("a/./b/../c") == "a{s}c" and path.parts("a/b/c").length() == 3
+    assert path.extension(".hidden") == "" and path.is_absolute(path.absolute("x"))
+
+test "files"
+    let d = path.join(files.temp(), "mcode-test-{uuid.short(6)}")
+    files.create_folder(path.join(d, "one", "two"))
+    let f = path.join(d, "سلام.txt")
+    files.write(f, "خط یک\nline 2\n")
+    files.append(f, "end")
+    assert files.read(f) == "خط یک\nline 2\nend"
+    assert files.read_lines(f) == ["خط یک", "line 2", "end"]
+    assert [l for l in files.lines(f)] == ["خط یک", "line 2", "end"]
+    assert files.size(f) == files.read_bytes(f).length() and files.exists(f) and files.is_file(f) and files.is_folder(d)
+    files.copy(f, path.join(d, "one", "two", "x.TXT"))
+    assert files.list(d).sort() == ["one", "سلام.txt"].sort()
+    assert files.find(d, "*.txt").length() == 2
+    files.copy(d, d + "2")
+    assert files.list_all(d + "2").length() == 2
+    files.move(f, path.join(d, "moved.txt"))
+    assert not files.exists(f)
+    let b = bytes([0, 255, 10, 13])
+    files.write_bytes(f, b)
+    assert files.read_bytes(f) == b
+    assert files.modified(f) > 1700000000
+    files.delete(d)
+    files.delete(d + "2")
+    assert not files.exists(d)
+    var why = ""
+    try
+        files.read("no-such-file.txt")
+    catch e
+        why = e.message
+        assert e.kind == "file"
+    assert why == "cannot read 'no-such-file.txt': it does not exist"
+    assert files.matches("Report.PDF", "*.pdf") and not files.matches("a.txt", "?b*")
+    assert files.size_text(1536) == "1.5 KB" and files.size_text(3 * 1024 * 1024) == "3.0 MB"
+
+test "system and process"
+    assert system.processors() > 0 and system.total_memory() > 1000000 and system.process_id() > 0
+    system.set_env("MC_X", "سلام")
+    assert system.env("MC_X") == "سلام" and system.env("MC_NONE") == none
+    assert files.exists(system.program_path())
+    let r = process.run("echo hello")
+    assert r.ok() and r.output.trim() == "hello"
+    let q = process.run("exit 3")
+    assert q.code == 3
+    let i = process.run(if system.is_windows() then "findstr b" else "grep b", input: "abc\nxyz\n")
+    assert i.output.trim() == "abc"
+    let t = system.current_folder()
+    system.change_folder(files.temp())
+    system.change_folder(t)
+    assert system.current_folder() == t
+
+test "json"
+    let v = json.parse('{"a": [1, 2.5, "x\\n\\u0633", true, null], "b": {"c": -3e2}, "big": 12345678901234}')
+    assert v.a[0] == 1 and v.a[1] == 2.5 and v.a[2] == "x\nس" and v.a[3] == true and v.a[4] == none
+    assert v.b.c == -300 and v.big == 12345678901234
+    assert json.write([1, "a\"b", none, true, 1.5]) == '[1,"a\\"b",null,true,1.5]'
+    assert json.parse(json.pretty(v)) == v
+    assert json.pretty({"a": [1]}) == '{\n  "a": [\n    1\n  ]\n}'.replace("\\n", "\n")
+    var m = ""
+    try
+        json.parse('{"a": 1,}')
+    catch e
+        m = e.message
+    assert m == "invalid JSON at line 1, column 9: expected a name in double quotes"
+    for bad in ["", "[1", "tru", "1 2", "\"a", "[1,]", "-", "\{", "01x"]
+        assert not json.is_valid(bad)
+    assert json.is_valid("[]") and json.write(json.parse("{}")) == "\{}"
+
+test "encoding and url"
+    assert encoding.to_base64(bytes("hello")) == "aGVsbG8=" and text(encoding.from_base64("aGVsbG8=")) == "hello"
+    for n in 0..20
+        let b = bytes([i * 37 % 256 for i in 0..<n])
+        assert encoding.from_base64(encoding.to_base64(b)) == b and encoding.from_base64(encoding.to_base64url(b)) == b
+        assert encoding.from_hex(encoding.to_hex(b)) == b
+    assert encoding.crc32(bytes("123456789")) == 0xcbf43926 and encoding.parse_base("ff", 16) == 255
+    assert url.encode("a b&سلام") == "a%20b%26%D8%B3%D9%84%D8%A7%D9%85" and url.decode(url.encode("a b&سلام%")) == "a b&سلام%"
+    let u = url.parse("https://site.com:8080/a/b?x=1&y=a+b#top")
+    assert u.scheme == "https" and u.host == "site.com" and u.port == 8080 and u.path == "/a/b" and u.fragment == "top"
+    assert u.parameters() == {"x": "1", "y": "a b"} and u.to_text() == "https://site.com:8080/a/b?x=1&y=a+b#top"
+    assert url.join("http://a.com/x/y?q=1", "z") == "http://a.com/x/z" and url.join("http://a.com:81/x/y", "/p?a=1") == "http://a.com:81/p?a=1" and url.join("http://a.com/x/y/", "../k") == "http://a.com/x/k"
+    assert url.query({"q": "a b", "z": "1"}) == "q=a%20b&z=1"
+    assert uuid.is_valid(uuid.new()) and uuid.new() != uuid.new() and uuid.is_valid(uuid.ordered()) and uuid.short().length() == 10
+
+test "arguments"
+    assert args().length() == 0 and system.args() == args()
+
+test "all of math"
+    func near(a: float, b: float) -> bool = abs(a - b) < 0.000001
+    assert near(math.tan(1), 1.5574077) and near(math.asin(0.5), 0.5235988) and near(math.acos(0.5), 1.0471976) and near(math.atan(1), 0.7853982)
+    assert near(math.atan2(1, -1), 2.3561945) and near(math.sinh(1), 1.1752012) and near(math.cosh(1), 1.5430806) and near(math.tanh(1), 0.7615942)
+    assert near(math.cbrt(27), 3) and near(math.log2(8), 3) and near(math.log10(1000), 3) and near(math.exp(1), 2.7182818) and near(math.hypot(3, 4), 5)
+
+test "values of any kind"
+    let v: any = json.parse('{"a": [1, 2.5, "x", null, true]}')
+    assert v.kind() == "map" and [x.kind() for x in v["a"]] == ["int", "float", "text", "none", "bool"]
+    assert v.remove("a") and not v.remove("a") and v.length() == 0
+
+test "random numbers"
+    random.seed(7)
+    let a = [random.int(1, 1000) for _ in 1..20]
+    random.seed(7)
+    assert a == [random.int(1, 1000) for _ in 1..20] and a.unique().length() > 10

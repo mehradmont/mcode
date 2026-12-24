@@ -1,0 +1,421 @@
+## Web servers: pages, APIs, forms, sessions, files and live connections
+use json
+use url
+use html
+use files
+use path
+use socket
+use websocket
+use parallel
+use crypto
+
+extern func sleep(seconds: float) = "sys_sleep"
+extern func _find(b: bytes, part: text, start: int) -> int = "by_find"
+
+## What a browser asked for.
+type Request
+    method: text
+    path: text
+    query: {text: text} = {}
+    headers: {text: text} = {}
+    body: bytes = bytes()
+    ## The parts of the address: /users/:id gives params["id"]
+    params: {text: text} = {}
+    ## The address of the visitor.
+    address = ""
+    _set: {text: text} = {}
+    _app: App? = none
+    _form: {text: text}? = none
+    _files: {text: Upload} = {}
+    ## A part of the address, such as :id.
+    func param(name: text) -> text = my.params.get(name) or ""
+    ## A value after the ? in the address.
+    func get(name: text, default: text = "") -> text = my.query.get(name) or default
+    func header(name: text) -> text = my.headers.get(name.lower()) or ""
+    func text() -> text = text(my.body)
+    ## The body read as JSON.
+    func json() -> any
+        try
+            return json.parse(text(my.body))
+        catch e
+            fail error(e.message, kind: "bad request")
+    ## The fields of a form.
+    func form() -> {text: text}
+        let have = my._form
+        if have != none
+            return have
+        let f: {text: text} = {}
+        let kind = me.header("content-type")
+        if kind.starts_with("multipart/form-data")
+            me._multipart(kind.after("boundary=").before(";").replace("\"", ""), f)
+        else if kind.starts_with("application/x-www-form-urlencoded")
+            f.add_all(url.parse_query(text(my.body)))
+        my._form = f
+        return f
+    ## One field of a form.
+    func field(name: text, default: text = "") -> text = me.form().get(name) or default
+    ## A file sent with a form, or none.
+    func file(name: text) -> Upload?
+        me.form()
+        return my._files.get(name)
+    func _multipart(boundary: text, out: {text: text})
+        let mark = "--" + boundary
+        var at = _find(my.body, mark, 0)
+        while at >= 0
+            let a = at + mark.byte_length() + 2
+            let b = _find(my.body, "\r\n" + mark, a)
+            let h = _find(my.body, "\r\n\r\n", a)
+            if b < 0 or h < 0 or h > b
+                return
+            let head = text(my.body.slice(a, h))
+            let data = my.body.slice(min(h + 4, b), b)
+            let name = head.between("name=\"", "\"") or ""
+            let file = head.between("filename=\"", "\"")
+            if file == none
+                out[name] = text(data)
+            else if not file.is_empty()
+                my._files[name] = Upload(path.name(file.replace("\\", "/")), data)
+            at = b + 2
+    ## A cookie, or "".
+    func cookie(name: text) -> text
+        for c in me.header("cookie").split(";")
+            if c.before("=").trim() == name
+                return url.decode(c.after("=").trim())
+        return ""
+    ## Values that stay with a visitor between pages: req.session()["user"] = 5
+    func session() -> {text: any}
+        let app = my._app
+        if app == none
+            return {}
+        var id = me.cookie("sid")
+        if id.is_empty() or id not in app._sessions
+            id = crypto.token(24)
+            app._sessions[id] = {}
+            my._set["Set-Cookie"] = "sid={id}; Path=/; HttpOnly; SameSite=Lax"
+        return app._sessions[id]
+
+## A file that was sent with a form.
+type Upload
+    name: text
+    data: bytes
+    func save(file: text) = files.write_bytes(file, my.data)
+
+## What the server answers.
+type Response
+    body: bytes
+    status = 200
+    headers: {text: text} = {}
+    func to_response() -> Response = me
+    ## Adds a header.
+    func header(name: text, value: text) -> Response
+        my.headers[name] = value.replace("\r", " ").replace("\n", " ")
+        return me
+    func cookie(name: text, value: text, days: int = 30) -> Response = me.header("Set-Cookie", "{name}={url.encode(value)}; Path=/; Max-Age={days * 86400}; HttpOnly; SameSite=Lax")
+    func with_status(status: int) -> Response
+        my.status = status
+        return me
+
+extend text
+    func to_response() -> Response = Response(bytes(me), 200, {"Content-Type": "text/plain; charset=utf-8"})
+extend html.Html
+    func to_response() -> Response = page(my.code)
+extend any
+    func to_response() -> Response = json(me)
+extend<V> {text: V}
+    func to_response() -> Response = json(me)
+extend<T> [T]
+    func to_response() -> Response = json(me)
+extend bytes
+    func to_response() -> Response = Response(me, 200, {"Content-Type": "application/octet-stream"})
+
+## Answers with a web page made of HTML code.
+func page(code: text) -> Response = Response(bytes(code), 200, {"Content-Type": "text/html; charset=utf-8"})
+## Answers with JSON made from any value.
+func json(value: any, status: int = 200) -> Response = Response(bytes(json.write(value)), status, {"Content-Type": "application/json; charset=utf-8"})
+## Sends the browser to another address.
+func redirect(to: text) -> Response = Response(bytes(), 303, {"Location": to})
+## Answers with an error status and a message.
+func problem(status: int, message: text) -> Response = json({"error": message}, status)
+func not_found(message: text = "not found") -> Response = problem(404, message)
+## Answers with the contents of a file.
+func file(name: text) -> Response = Response(files.read_bytes(name), 200, {"Content-Type": content_type(name)})
+
+let _types = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json", ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".pdf": "application/pdf", ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".wav": "audio/wav", ".woff": "font/woff", ".woff2": "font/woff2", ".xml": "application/xml", ".wasm": "application/wasm", ".zip": "application/zip", ".csv": "text/csv; charset=utf-8"}
+func content_type(name: text) -> text = _types.get(path.extension(name).lower()) or "application/octet-stream"
+
+type _Route
+    method: text
+    parts: [text]
+    run: (Request) -> Response
+type _Folder
+    start: text
+    folder: text
+
+let _status = {200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 303: "See Other", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 429: "Too Many Requests", 500: "Internal Server Error"}
+
+type App
+    _routes: [_Route] = []
+    _folders: [_Folder] = []
+    _before: [(Request) -> Response?] = []
+    _after: [func(Request, Response)] = []
+    _sockets: {text: func(websocket.Connection, Request)} = {}
+    _sessions: {text: {text: any}} = {}
+    _missing: ((Request) -> Response)? = none
+    _lock: parallel.Lock = parallel.lock()
+    _server: socket.Server? = none
+    _stopped = false
+    ## Runs several requests at the same time. Protect shared data with parallel.lock().
+    parallel = false
+    ## The largest body the server accepts, in bytes.
+    max_body = 32 * 1024 * 1024
+    ## Prints every request.
+    show_requests = false
+
+    ## Answers for a method and address: app.on("GET", "/users/:id", req -> ...)
+    func on<T>(method: text, address: text, handler: (Request) -> T)
+        my._routes.add(_Route(method, _parts(address), r -> handler(r).to_response()))
+    func get<T>(address: text, handler: (Request) -> T) = me.on("GET", address, handler)
+    func post<T>(address: text, handler: (Request) -> T) = me.on("POST", address, handler)
+    func put<T>(address: text, handler: (Request) -> T) = me.on("PUT", address, handler)
+    func patch<T>(address: text, handler: (Request) -> T) = me.on("PATCH", address, handler)
+    func delete<T>(address: text, handler: (Request) -> T) = me.on("DELETE", address, handler)
+    ## Serves the files of a folder.
+    func files(address: text, folder: text)
+        my._folders.add(_Folder(if address.ends_with("/") then address else address + "/", folder))
+    ## Runs before every request. A Response ends the request, none continues.
+    func before(check: (Request) -> Response?)
+        my._before.add(check)
+    ## Runs after every request, for example to add headers.
+    func after(work: func(Request, Response))
+        my._after.add(work)
+    ## Answers when nothing else fits.
+    func missing<T>(handler: (Request) -> T)
+        my._missing = r -> handler(r).to_response()
+    ## A live connection (WebSocket): app.live("/chat", (c, req) -> ...)
+    func live(address: text, handler: func(websocket.Connection, Request))
+        my._sockets[address] = handler
+    ## Lets pages of other sites use this server.
+    func allow_other_sites(origin: text = "*")
+        me.after() do req, res
+            res.headers["Access-Control-Allow-Origin"] = origin
+            res.headers["Access-Control-Allow-Headers"] = "*"
+            res.headers["Access-Control-Allow-Methods"] = "*"
+
+    ## Accepts only visitors who came with ?key=... once (used by the library 'desktop').
+    func require_key(key: text)
+        my._before.insert(0) do req
+            if req.cookie("key") == key
+                return none
+            if req.get("key") == key
+                return redirect(req.path).header("Set-Cookie", "key={key}; Path=/; HttpOnly; SameSite=Strict")
+            return problem(403, "this program is private")
+    ## Finds the answer to a request (also useful in tests).
+    func handle(req: Request) -> Response
+        req._app = me
+        var res = me._answer(req)
+        for f in my._after
+            f(req, res)
+        for k, v in req._set
+            if k not in res.headers
+                res.headers[k] = v
+        return res
+    func _answer(req: Request) -> Response
+        try
+            for f in my._before
+                let r = f(req)
+                if r != none
+                    return r
+            let ps = _parts(req.path)
+            var other = false
+            for r in my._routes
+                let m = _fit(r.parts, ps)
+                if m != none
+                    if r.method == req.method or (r.method == "GET" and req.method == "HEAD")
+                        req.params = m
+                        return r.run(req)
+                    other = true
+            if req.method == "GET" or req.method == "HEAD"
+                for f in my._folders
+                    if (req.path + "/").starts_with(f.start)
+                        let r = _serve(f.folder, req.path.slice(f.start.length()))
+                        if r != none
+                            return r
+            if req.method == "OPTIONS"
+                return Response(bytes(), 204)
+            if other
+                return problem(405, "this address does not accept {req.method}")
+            let m = my._missing
+            return if m == none then not_found() else m(req).with_status(404)
+        catch e
+            # "data" = the sent JSON does not fit the type
+            if e.kind == "bad request" or e.kind == "data"
+                return problem(400, e.message)
+            say "error in {req.method} {req.path}: {e}"
+            return problem(500, "something went wrong on the server")
+
+    ## Does something while no other request is handled.
+    func locked<T>(work: () -> T) -> T = my._lock.get(work)
+    ## Starts the server and keeps it running: app.run(8080)
+    func run(port: int = 8080, host: text = "127.0.0.1")
+        me.start(port, host)
+        say "The server is running at http://localhost:{me.port()} (press Ctrl+C to stop)"
+        me._accept_loop()
+    ## Starts the server beside the rest of the program and returns its port.
+    func start_in_background(port: int = 0, host: text = "127.0.0.1") -> int
+        me.start(port, host)
+        parallel.background(() -> me._accept_loop())
+        return me.port()
+    func start(port: int, host: text)
+        my._server = socket.listen(port, host)
+    func port() -> int = if my._server == none then 0 else my._server.port()
+    func stop()
+        my._stopped = true
+        if my._server != none
+            my._server.close()
+    func _accept_loop()
+        let s = my._server
+        if s == none
+            return
+        while not my._stopped
+            try
+                let c = s.accept()
+                parallel.background(() -> me._serve_connection(c))
+            catch e
+                if not my._stopped
+                    say "error: {e}"
+                    sleep(0.05)
+
+    func _serve_connection(c: socket.Connection)
+        try
+            c.timeout(30)
+            while me._one(c)
+                c.timeout(30)
+        catch e
+            if e.kind != "timeout"
+                say "error: {e}"
+        c.close()
+    # reads and answers one request; false ends the connection
+    func _one(c: socket.Connection) -> bool
+        let buf = bytes()
+        var end = -1
+        while end < 0
+            let b = c.receive()
+            if b.is_empty()
+                return false
+            let from = max(buf.length() - 3, 0)
+            buf.extend_with(b)
+            end = _find(buf, "\r\n\r\n", from)
+            if end < 0 and buf.length() > 65536
+                _send(c, "GET", problem(431, "the headers are too long"), false)
+                return false
+        let lines = text(buf.slice(0, end)).split("\r\n")
+        let first = lines[0].split(" ")
+        if first.length() != 3 or not first[2].starts_with("HTTP/1.")
+            _send(c, "GET", problem(400, "bad request"), false)
+            return false
+        let req = Request(first[0].upper(), url.decode(first[1].before("?")), url.parse_query(first[1].after("?")))
+        for l in lines.drop(1)
+            let k = l.before(":").lower()
+            let v = l.after(":").trim()
+            req.headers[k] = if k in req.headers then req.headers[k] + (if k == "cookie" then "; " else ", ") + v else v
+        req.address = c.address()
+        let rest = buf.slice(end + 4)
+        if req.header("upgrade").lower() == "websocket"
+            return me._live(c, req, rest)
+        if req.header("expect").lower() == "100-continue"
+            c.send("HTTP/1.1 100 Continue\r\n\r\n")
+        c.put_back(rest)
+        if req.header("transfer-encoding").lower() == "chunked"
+            while true
+                let l = c.receive_line()
+                if l == none
+                    return false
+                let n = _hex(l.before(";").trim())
+                if n < 0 or req.body.length() + n > my.max_body
+                    _send(c, req.method, problem(413, "the body is too large"), false)
+                    return false
+                if n == 0
+                    c.receive_line()
+                    break
+                let b = c.receive_exactly(n)
+                if b == none
+                    return false
+                req.body.extend_with(b)
+                c.receive_line()
+        else
+            let n = req.header("content-length").to_int() or 0
+            if n < 0 or n > my.max_body
+                _send(c, req.method, problem(413, "the body is too large"), false)
+                return false
+            if n > 0
+                let b = c.receive_exactly(n)
+                if b == none
+                    return false
+                req.body = b
+        let keep = req.header("connection").lower() != "close" and first[2] == "HTTP/1.1"
+        let res = if my.parallel then me.handle(req) else my._lock.get(() -> me.handle(req))
+        if my.show_requests
+            say "{req.method} {req.path} -> {res.status}"
+        return _send(c, req.method, res, keep) and keep
+    func _live(c: socket.Connection, req: Request, rest: bytes) -> bool
+        let f = my._sockets.get(req.path)
+        let origin = req.header("origin")
+        if f == none
+            _send(c, "GET", not_found(), false)
+            return false
+        # another site must not use the visitor's cookies
+        if not origin.is_empty() and origin.after("://") != req.header("host")
+            _send(c, "GET", problem(403, "wrong origin"), false)
+            return false
+        c.send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {websocket.accept_key(req.header("sec-websocket-key"))}\r\n\r\n")
+        c.put_back(rest)
+        c.timeout(0)
+        req._app = me
+        f(websocket.from_server(c), req)
+        return false
+
+func _hex(t: text) -> int
+    var r = 0
+    for x in t.lower()
+        let d = "0123456789abcdef".index_of(x)
+        if d < 0
+            return -1
+        r = r * 16 + d
+    return if t.is_empty() then -1 else r
+func _parts(p: text) -> [text] = p.split("/").filter(x -> not x.is_empty())
+func _fit(want: [text], have: [text]) -> {text: text}?
+    let m: {text: text} = {}
+    for i, w in want
+        if w.starts_with("*")
+            m[w.slice(1)] = have.drop(i).join("/")
+            return m
+        if i >= have.length()
+            return none
+        if w.starts_with(":")
+            m[w.slice(1)] = have[i]
+        else if w != have[i]
+            return none
+    return if want.length() == have.length() then m else none
+func _serve(folder: text, name: text) -> Response?
+    for p in name.replace("\\", "/").split("/")
+        if p == ".." or ":" in p or "\0" in p
+            return none
+    var f = if name.is_empty() then folder else path.join(folder, name)
+    if files.is_folder(f)
+        f = path.join(f, "index.html")
+    if not files.is_file(f)
+        return none
+    return file(f)
+func _send(c: socket.Connection, method: text, res: Response, keep: bool) -> bool
+    var h = "HTTP/1.1 {res.status} {_status.get_or(res.status, "Status")}\r\n"
+    for k, v in res.headers
+        h += "{k}: {v}\r\n"
+    h += "Content-Length: {res.body.length()}\r\nConnection: {if keep then "keep-alive" else "close"}\r\n\r\n"
+    let out = bytes(h)
+    if method != "HEAD"
+        out.extend_with(res.body)
+    return c.send(out)
+
+func new_key() -> text = crypto.token(24)
+## Creates a web application.
+func app() -> App = App()

@@ -1,0 +1,147 @@
+# many features used together in unusual ways
+use json
+use collections
+use parallel
+use time
+use math
+
+interface Shape
+    func area() -> float
+    func name() -> text
+
+type Circle(r: float)
+    func area() -> float = math.pi * my.r ** 2
+    func name() -> text = "circle"
+type Rect(w: float, h: float)
+    func name() -> text = "shape"
+    func area() -> float = my.w * my.h
+
+choice Tree<T>
+    Leaf
+    Node(left: Tree<T>, value: T, right: Tree<T>)
+
+extend<T> Tree<T>
+    func insert(v: T) -> Tree<T> = match me
+        Leaf -> Node(Leaf, v, Leaf)
+        Node(l, x, r) -> if v < x then Node(l.insert(v), x, r) else if v > x then Node(l, x, r.insert(v)) else me
+    func to_list() -> [T] = match me
+        Leaf -> []
+        Node(l, x, r) -> l.to_list() + [x] + r.to_list()
+
+type Stack<T>
+    items: [T] = []
+    func push(v: T) -> Stack<T>
+        my.items.add(v)
+        return me
+    func pop() -> T? = if my.items.is_empty() then none else my.items.pop()
+
+type Vec(x: float, y: float)
+    func plus(o: Vec) -> Vec = Vec(my.x + o.x, my.y + o.y)
+    func times(k: float) -> Vec = Vec(my.x * k, my.y * k)
+    func equals(o: Vec) -> bool = my.x == o.x and my.y == o.y
+    func to_text() -> text = "<{my.x}, {my.y}>"
+
+func bump(m: parallel.Lock, f: func())
+    repeat 1000
+        m.use(f)
+type Account
+    owner: text
+    balance: int = 0
+    history: [(text, int)] = []
+    tags: {text: [int]} = {}
+    parent: Account? = none
+
+func compose<A, B, C>(f: (A) -> B, g: (B) -> C) -> (A) -> C = x -> g(f(x))
+func fib_memo(n: int, memo: {int: int}) -> int
+    if n < 2
+        return n
+    if n in memo
+        return memo[n]
+    let r = fib_memo(n - 1, memo) + fib_memo(n - 2, memo)
+    memo[n] = r
+    return r
+
+test "interfaces"
+    let shapes: [Shape] = [Circle(1.0), Rect(2.0, 3.0)]
+    assert shapes.map(s -> s.name()) == ["circle", "shape"] and round(shapes.map(s -> s.area()).sum()) == 9
+    assert shapes.max_by(s -> s.area())!.name() == "shape"
+    var n = 0
+    for s in shapes
+        if s is Circle
+            n += 1
+    assert n == 1
+
+test "generic trees"
+    var t: Tree<int> = Leaf
+    for x in [5, 2, 8, 1, 9, 5]
+        t = t.insert(x)
+    assert t.to_list() == [1, 2, 5, 8, 9]
+    var w: Tree<text> = Leaf
+    for x in "the quick brown fox".words()
+        w = w.insert(x)
+    assert w.to_list().join(" ") == "brown fox quick the"
+
+test "functions"
+    let f = compose(x -> x + 1, (x: int) -> "n{x}")
+    assert f(4) == "n5" and fib_memo(80, {}) == 23416728348467685
+    let adders = [((x: int) -> x + i) for i in 1..3]
+    assert adders.map(a -> a(10)) == [11, 12, 13]
+    let counter = () ->
+        return 5
+    assert counter() == 5
+
+test "operators and stacks"
+    let s: Stack<Vec> = Stack()
+    s.push(Vec(1, 2)).push(Vec(3, 4))
+    assert s.pop()! + Vec(1, 1) * 2 == Vec(5, 6) and "{s.pop()}" == "<1.0, 2.0>" and s.pop() == none
+
+test "nested data through json"
+    let a = Account("Sara", 5, [("in", 3), ("out", -1)], {"x": [1, 2]}, Account("Bank"))
+    let t = json.write(a)
+    let b: Account = json.parse(t)
+    assert b.parent!.owner == "Bank" and b.history[1].1 == -1 and b.tags["x"][1] == 2 and json.write(b) == t
+
+test "control flow"
+    var log = ""
+    for i in 1..5
+        try
+            if i == 2
+                continue
+            if i == 4
+                break
+            log += "{i}"
+        finally
+            log += "f"
+    assert log == "1ff3ff"
+    func early() -> int
+        for i in 1..10
+            try
+                if i == 3
+                    return i
+            finally
+                log += "."
+        return 0
+    assert early() == 3 and log.ends_with("...")
+    let grid = [[r * c for c in 1..3] for r in 1..3]
+    assert grid[2][2] == 9 and [x for row in grid for x in row if x % 2 == 0].sum() == 20
+    let (a, bc) = (1, (2, "z"))
+    let (b, c) = bc
+    assert a + b == 3 and c == "z"
+    let k = match (a, b)
+        (1, 2) -> "yes"
+        else -> "no"
+    assert k == "yes"
+
+test "threads share safely"
+    let m = parallel.lock()
+    var total = 0
+    let jobs = [parallel.start(() -> bump(m, () -> total += 1)) for _ in 1..8]
+    for j in jobs
+        j.wait()
+    assert total == 8000
+
+test "text corner cases"
+    assert "".split(",") == [""] and "a".repeat(0) == "" and "👍🏽é".length() == 3 and "ß".upper().length() >= 1
+    assert "{1 + 1}{2}\{x\}" == "22\{x\}" and "x" * 3 == "xxx" and "abc"[-1] == "c" and "سلام".reverse() == "مالس"
+    let ab = "ab"
+    assert "a\tb\\".length() == 4 and "%d" == "%d" and "{3.14159:.2}|{5:03}|{ab:>5}|{1234567:,}" == "3.14|005|   ab|1,234,567"

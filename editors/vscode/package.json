@@ -1,0 +1,33 @@
+{
+  "name": "mcode",
+  "displayName": "Mcode",
+  "description": "The Mcode language: colours, errors while typing, completion, help on hover, run, test and build",
+  "version": "1.0.0",
+  "publisher": "mcode",
+  "license": "MIT",
+  "icon": "icon.png",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Snippets", "Linters"],
+  "keywords": ["mcode", "compiler", "persian"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:mcode"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false, "description": "Running programs needs a trusted folder." } },
+  "contributes": {
+    "languages": [{ "id": "mcode", "aliases": ["Mcode", "mcode"], "extensions": [".mcode"], "configuration": "./language-configuration.json", "icon": { "light": "./file.svg", "dark": "./file.svg" } }],
+    "grammars": [{ "language": "mcode", "scopeName": "source.mcode", "path": "./syntaxes/mcode.tmLanguage.json" }],
+    "snippets": [{ "language": "mcode", "path": "./snippets/mcode.json" }],
+    "commands": [
+      { "command": "mcode.run", "title": "Run", "category": "Mcode", "icon": "$(play)" },
+      { "command": "mcode.test", "title": "Run tests", "category": "Mcode", "icon": "$(beaker)" },
+      { "command": "mcode.build", "title": "Build .exe", "category": "Mcode", "icon": "$(package)" },
+      { "command": "mcode.new", "title": "New project", "category": "Mcode" }
+    ],
+    "menus": {
+      "editor/title/run": [{ "command": "mcode.run", "when": "resourceLangId == mcode", "group": "navigation@1" }, { "command": "mcode.test", "when": "resourceLangId == mcode", "group": "navigation@2" }, { "command": "mcode.build", "when": "resourceLangId == mcode", "group": "navigation@3" }],
+      "commandPalette": [{ "command": "mcode.run", "when": "editorLangId == mcode" }, { "command": "mcode.test", "when": "editorLangId == mcode" }, { "command": "mcode.build", "when": "editorLangId == mcode" }]
+    },
+    "keybindings": [{ "command": "mcode.run", "key": "f5", "when": "editorLangId == mcode && !inDebugMode" }, { "command": "mcode.test", "key": "f6", "when": "editorLangId == mcode && !inDebugMode" }, { "command": "mcode.build", "key": "f7", "when": "editorLangId == mcode && !inDebugMode" }],
+    "configuration": { "title": "Mcode", "properties": { "mcode.path": { "type": "string", "default": "", "scope": "machine", "description": "Full path of mcode.exe. Leave empty to find the installed one." }, "mcode.checkWhileTyping": { "type": "boolean", "default": true, "description": "Show errors while typing." } } },
+    "configurationDefaults": { "[mcode]": { "editor.tabSize": 4, "editor.insertSpaces": true, "editor.wordBasedSuggestions": "off" } }
+  }
+}

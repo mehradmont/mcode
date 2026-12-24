@@ -1,0 +1,18 @@
+# NAME - a program with a window
+use gui
+
+let w = gui.window("NAME", 460, 320)
+w.title("NAME")
+let row = w.row()
+let name = row.input()
+let greet = row.button("Greet")
+let answer = w.label("Type your name and press the button.")
+
+func say_hello()
+    answer.set_text("Hello, {name.text()}!")
+
+greet.on_click(say_hello)
+name.on_enter(say_hello)
+w.space()
+w.button("Close", () -> w.close())
+w.run()

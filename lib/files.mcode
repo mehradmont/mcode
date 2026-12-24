@@ -1,0 +1,147 @@
+## Files and folders: read, write, copy, search
+use path
+
+extern func _read(p: text) -> text = "fs_read_text"
+extern func _read_bytes(p: text) -> bytes = "fs_read"
+extern func _write_text(p: text, t: text, app: bool) = "fs_write_text"
+extern func _write_bytes(p: text, b: bytes, app: bool) = "fs_write"
+extern func _kind(p: text) -> int = "fs_kind"
+extern func _delete(p: text) = "fs_delete"
+extern func _rmdir(p: text) = "fs_rmdir"
+extern func _mkdir(p: text) = "fs_mkdir"
+extern func _list(p: text) -> [text] = "fs_list"
+extern func _copy(a: text, b: text) = "fs_copy"
+extern func _rename(a: text, b: text) = "fs_rename"
+extern func _open(p: text) -> ptr = "fs_open"
+extern func _next_line(h: ptr) -> text? = "fs_next_line"
+extern func _close(h: ptr) = "fs_close"
+extern func _folder(w: int) -> text = "sys_folder"
+
+## The whole file as text.
+func read(file: text) -> text = _read(file)
+## The whole file as raw bytes.
+func read_bytes(file: text) -> bytes = _read_bytes(file)
+## The lines of a text file.
+func read_lines(file: text) -> [text] = _read(file).lines()
+## Writes text to a file. An existing file is replaced.
+func write(file: text, content: text) = _write_text(file, content, false)
+func write_bytes(file: text, content: bytes) = _write_bytes(file, content, false)
+func write_lines(file: text, lines: [text]) = _write_text(file, lines.join("\n") + "\n", false)
+## Adds text to the end of a file.
+func append(file: text, content: text) = _write_text(file, content, true)
+func append_bytes(file: text, content: bytes) = _write_bytes(file, content, true)
+
+## Goes through a big file line by line: for line in files.lines("big.txt")
+type Lines
+    _handle: ptr
+    _open = true
+    func next() -> text?
+        if not my._open
+            return none
+        let l = _next_line(my._handle)
+        if l == none
+            my.close()
+        return l
+    func close()
+        if my._open
+            my._open = false
+            _close(my._handle)
+
+func lines(file: text) -> Lines = Lines(_open(file))
+
+func exists(file: text) -> bool = _kind(file) != 0
+func is_file(file: text) -> bool = _kind(file) == 1
+func is_folder(file: text) -> bool = _kind(file) == 2
+## The size in bytes.
+extern func size(file: text) -> int = "fs_size"
+## When the file was last changed, in seconds since 1970 (see the library 'time').
+extern func modified(file: text) -> float = "fs_modified"
+
+## Deletes a file, or a folder with everything in it.
+func delete(file: text)
+    if _kind(file) == 2
+        for n in _list(file)
+            delete(path.join(file, n))
+        _rmdir(file)
+    else
+        _delete(file)
+## Copies a file or a whole folder.
+func copy(from: text, to: text)
+    if _kind(from) == 2
+        create_folder(to)
+        for n in _list(from)
+            copy(path.join(from, n), path.join(to, n))
+    else
+        _copy(from, to)
+## Moves or renames a file or folder.
+func move(from: text, to: text) = _rename(from, to)
+## Creates a folder, and the folders above it when needed.
+func create_folder(folder: text)
+    if folder.is_empty() or _kind(folder) == 2
+        return
+    let up = path.folder(folder)
+    if up != folder
+        create_folder(up)
+    _mkdir(folder)
+
+## The names in a folder.
+func list(folder: text = ".") -> [text] = _list(folder)
+## All files in a folder and the folders inside it.
+func list_all(folder: text = ".") -> [text]
+    let out: [text] = []
+    for n in _list(folder)
+        let p = if folder == "." then n else path.join(folder, n)
+        if _kind(p) == 2
+            out.add_all(list_all(p))
+        else
+            out.add(p)
+    return out
+## Finds files by a pattern such as "*.txt" in a folder and the folders inside it.
+func find(folder: text, pattern: text) -> [text] = list_all(folder).filter(p -> matches(path.name(p), pattern))
+## Does a name fit a pattern with * and ? in it?
+func matches(name: text, pattern: text) -> bool
+    let n = name.lower().chars()
+    let p = pattern.lower().chars()
+    var i = 0
+    var j = 0
+    var star = -1
+    var mark = 0
+    while i < n.length()
+        if j < p.length() and (p[j] == "?" or (p[j] == n[i] and p[j] != "*"))
+            i += 1
+            j += 1
+        else if j < p.length() and p[j] == "*"
+            star = j
+            mark = i
+            j += 1
+        else if star >= 0
+            mark += 1
+            i = mark
+            j = star + 1
+        else
+            return false
+    while j < p.length() and p[j] == "*"
+        j += 1
+    return j == p.length()
+
+## A size that is easy to read: size_text(1536) is "1.5 KB".
+func size_text(bytes: int) -> text
+    if bytes < 1024
+        return "{bytes} B"
+    var v = bytes / 1024
+    for u in ["KB", "MB", "GB"]
+        if v < 1024
+            return "{round_to(v, 1)} {u}"
+        v = v / 1024
+    return "{round_to(v, 1)} TB"
+
+func home() -> text = _folder(0)
+func temp() -> text = _folder(1)
+## The folder where programs keep their settings.
+func app_data(app: text) -> text
+    let d = path.join(_folder(2), app)
+    create_folder(d)
+    return d
+func desktop() -> text = _folder(3)
+func documents() -> text = _folder(4)
+func downloads() -> text = _folder(5)

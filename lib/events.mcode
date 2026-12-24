@@ -1,0 +1,45 @@
+## Lets parts of a program tell each other what happened
+
+## A signal with a value: let clicked = events.new<int>(); clicked.listen(x -> say x); clicked.send(5)
+type Event<T>
+    _listeners: {int: func(T)} = {}
+    _last = 0
+    ## Calls work at every signal and returns a number for 'forget'.
+    func listen(work: func(T)) -> int
+        my._last += 1
+        my._listeners[my._last] = work
+        return my._last
+    ## Calls work only the first time.
+    func once(work: func(T)) -> int
+        let id = my._last + 1
+        return me.listen() do v
+            me.forget(id)
+            work(v)
+    func forget(id: int)
+        my._listeners.remove(id)
+    func send(value: T)
+        for f in my._listeners.values()
+            f(value)
+    func length() -> int = my._listeners.length()
+func new<T>() -> Event<T> = Event()
+
+## Signals with names and any values.
+type Hub
+    _events: {text: Event<any>} = {}
+    func on(name: text, work: func(any)) -> int = my._events.get_or_add(name, () -> new<any>()).listen(work)
+    func send(name: text, value: any = none)
+        let e = my._events.get(name)
+        if e != none
+            e.send(value)
+func hub() -> Hub = Hub()
+
+## A value that tells when it changes.
+type Value<T>
+    _value: T
+    changed: Event<T> = Event()
+    func get() -> T = my._value
+    func set(value: T)
+        if value != my._value
+            my._value = value
+            my.changed.send(value)
+func value<T>(start: T) -> Value<T> = Value(start)

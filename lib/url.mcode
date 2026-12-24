@@ -1,0 +1,93 @@
+## Web addresses: encode, decode and take apart
+
+## Makes text safe for a web address: "a b" becomes "a%20b".
+extern func encode(value: text) -> text = "url_encode"
+## Turns "a%20b" back into "a b".
+func decode(value: text) -> text = _dec(value, false)
+extern func _dec(value: text, plus: bool) -> text = "url_decode"
+
+## Builds "name=Ali&age=30" from a map.
+func query(values: {text: text}) -> text = [encode(k) + "=" + encode(v) for k, v in values].join("&")
+## Reads "name=Ali&age=30" into a map.
+func parse_query(source: text) -> {text: text}
+    let out: {text: text} = {}
+    for part in (if source.starts_with("?") then source.drop(1) else source).split("&")
+        if not part.is_empty()
+            out[_dec(part.before("="), true)] = _dec(part.after("="), true)
+    return out
+
+type Url
+    scheme = ""
+    host = ""
+    port = 0
+    path = ""
+    query = ""
+    fragment = ""
+    func parameters() -> {text: text} = parse_query(my.query)
+    func to_text() -> text
+        var r = if my.scheme.is_empty() then "" else my.scheme + "://"
+        r += my.host
+        if my.port != 0
+            r += ":{my.port}"
+        r += my.path
+        if not my.query.is_empty()
+            r += "?" + my.query
+        if not my.fragment.is_empty()
+            r += "#" + my.fragment
+        return r
+
+## Takes an address apart: parse("http://a.com:80/b?c=1").host
+func parse(address: text) -> Url
+    let u = Url()
+    var rest = address
+    let h = rest.index_of("#")
+    if h >= 0
+        u.fragment = rest.slice(h + 1)
+        rest = rest.slice(0, h)
+    let q = rest.index_of("?")
+    if q >= 0
+        u.query = rest.slice(q + 1)
+        rest = rest.slice(0, q)
+    let s = rest.index_of("://")
+    if s >= 0
+        u.scheme = rest.slice(0, s).lower()
+        rest = rest.slice(s + 3)
+        let p = rest.index_of("/")
+        u.host = if p < 0 then rest else rest.slice(0, p)
+        u.path = if p < 0 then "" else rest.slice(p)
+        let c = u.host.index_of(":")
+        if c >= 0
+            u.port = u.host.slice(c + 1).to_int() or 0
+            u.host = u.host.slice(0, c)
+    else
+        u.path = rest
+    return u
+
+## Finds where a link leads: join("http://a.com/x/y", "../z") is "http://a.com/z".
+func join(base: text, link: text) -> text
+    if "://" in link.before("?")
+        return link
+    let u = parse(base)
+    if link.starts_with("//")
+        return u.scheme + ":" + link
+    let l = parse(link)
+    u.fragment = l.fragment
+    if not l.path.is_empty() or not l.query.is_empty()
+        u.query = l.query
+    if not l.path.is_empty()
+        let from: [text] = if l.path.starts_with("/") then [] else u.path.split("/").slice(1, -1)
+        let out: [text] = from
+        let ps = (if l.path.starts_with("/") then l.path.drop(1) else l.path).split("/")
+        for i, p in ps
+            if p == ".."
+                if not out.is_empty()
+                    out.pop()
+                if i == ps.length() - 1
+                    out.add("")
+            else if p == "."
+                if i == ps.length() - 1
+                    out.add("")
+            else
+                out.add(p)
+        u.path = "/" + out.join("/")
+    return u.to_text()

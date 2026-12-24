@@ -1,0 +1,65 @@
+## Exact decimal numbers for money: 0.1 + 0.2 is exactly 0.3
+use bigint
+
+type Decimal
+    _n: bigint.BigInt
+    ## The number of decimal places.
+    places: int
+    func _to(p: int) -> bigint.BigInt = my._n * bigint.of(10).power(p - my.places)
+    func plus(o: Decimal) -> Decimal
+        let p = max(my.places, o.places)
+        return Decimal(me._to(p) + o._to(p), p)
+    func minus(o: Decimal) -> Decimal
+        let p = max(my.places, o.places)
+        return Decimal(me._to(p) - o._to(p), p)
+    func times(o: Decimal) -> Decimal = Decimal(my._n * o._n, my.places + o.places)
+    ## Divides and rounds to a number of places.
+    func divide(o: Decimal, places: int = 10) -> Decimal
+        if o._n.is_zero()
+            fail error("cannot divide by zero", kind: "math")
+        let k = places + 1 + o.places
+        let q = _whole_div(my._n * bigint.of(10).power(k), o._n)
+        return Decimal(q, my.places + places + 1).round(places)
+    func compare(o: Decimal) -> int
+        let p = max(my.places, o.places)
+        return me._to(p).compare(o._to(p))
+    func equals(o: Decimal) -> bool = me.compare(o) == 0
+    func negate() -> Decimal = Decimal(my._n.negate(), my.places)
+    func is_zero() -> bool = my._n.is_zero()
+    func is_negative() -> bool = my._n.is_negative()
+    ## Rounds; a half goes away from zero, like in a shop.
+    func round(places: int = 2) -> Decimal
+        if places >= my.places
+            return Decimal(me._to(places), places)
+        let k = bigint.of(10).power(my.places - places)
+        let half = _whole_div(k, bigint.of(2))
+        let n = my._n
+        return Decimal(_whole_div(if n.is_negative() then n - half else n + half, k), places)
+    func to_float() -> float = float(me.to_text())
+    func to_text() -> text
+        let d = my._n.abs().to_text().pad_left(my.places + 1, "0")
+        let i = d.length() - my.places
+        return (if my._n.is_negative() then "-" else "") + d.slice(0, i) + (if my.places > 0 then "." + d.slice(i) else "")
+    ## With commas: 1,234,567.50
+    func format(places: int = 2) -> text
+        let t = me.round(places).to_text()
+        let whole = t.before(".").replace("-", "")
+        var out = ""
+        for i, c in whole
+            if i > 0 and (whole.length() - i) % 3 == 0
+                out += ","
+            out += c
+        return (if t.starts_with("-") then "-" else "") + out + (if "." in t then "." + t.after(".") else "")
+# division towards zero
+func _whole_div(a: bigint.BigInt, b: bigint.BigInt) -> bigint.BigInt
+    let q = a.abs().div(b.abs())
+    return if a.is_negative() != b.is_negative() then q.negate() else q
+## Creates an exact number from text or a whole number: decimal.of("19.99")
+func of(value) -> Decimal
+    let t = text(value).trim().replace(",", "").replace("_", "")
+    if t.to_float() == none or "e" in t.lower()
+        fail error("'{value}' is not a decimal number", kind: "value")
+    let p = if "." in t then t.after(".").length() else 0
+    return Decimal(bigint.parse(t.replace(".", "")), p)
+## Adds up a list.
+func total(values: [Decimal]) -> Decimal = values.reduce(of("0"), (a, b) -> a + b)

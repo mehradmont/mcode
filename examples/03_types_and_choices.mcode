@@ -1,0 +1,47 @@
+# Types, choices, matching, interfaces and tests.
+# Run the tests with the Test button or: mcode test 03_types_and_choices.mcode
+use math
+
+choice Shape
+    Circle(radius: float)
+    Box(width: float, height: float)
+    Point
+
+func area(s: Shape) -> float = match s
+    Circle(r) -> math.pi * r ** 2
+    Box(w, h) -> w * h
+    Point -> 0.0
+
+type Money
+    amount: int
+    currency = "USD"
+    # these two functions make + and < work
+    func plus(other: Money) -> Money = Money(my.amount + other.amount, my.currency)
+    func compare(other: Money) -> int = my.amount - other.amount
+    func to_text() -> text = "{my.amount:,} {my.currency}"
+
+interface Animal
+    func sound() -> text
+
+type Dog
+    func sound() -> text = "woof"
+type Duck
+    func sound() -> text = "quack"
+
+# every type can get new functions
+extend text
+    func shout() -> text = me.upper() + "!"
+
+for s in [Circle(2), Box(3, 4), Point]
+    say "{s} has the area {area(s):.2}"
+say Money(1200) + Money(300), Money(5) < Money(6)
+let animals: [Animal] = [Dog(), Duck()]
+say animals.map(a -> a.sound().shout()).join(" ")
+
+test "area"
+    assert area(Box(3, 4)) == 12
+    assert area(Point) == 0
+
+test "money"
+    assert Money(1) + Money(2) == Money(3)
+    assert Money(1) < Money(2)

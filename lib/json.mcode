@@ -1,0 +1,24 @@
+## JSON: read it and write it
+
+extern func _parse(t: text) -> any = "js_parse"
+extern func _write(v: any, indent: int) -> text = "js_write"
+extern func _file(p: text) -> text = "fs_read_text"
+extern func _save(p: text, t: text, app: bool) = "fs_write_text"
+
+## Reads JSON text: json.parse("[1, 2]")[0]
+func parse(source: text) -> any = _parse(source)
+## Turns any value into JSON text.
+func write(value: any) -> text = _write(value, 0)
+## Turns any value into JSON text with line breaks and indentation.
+func pretty(value: any, indent: int = 2) -> text = _write(value, indent)
+## Reads a JSON file.
+func read(file: text) -> any = _parse(_file(file))
+## Writes a value to a JSON file.
+func save(file: text, value: any) = _save(file, _write(value, 2) + "\n", false)
+## Is this text valid JSON?
+func is_valid(source: text) -> bool
+    try
+        _parse(source)
+        return true
+    catch
+        return false

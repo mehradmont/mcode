@@ -1,0 +1,44 @@
+## Remembers results for some time
+use time
+use parallel
+
+type Cache<T>
+    ## How long a value stays, in seconds; 0 means forever.
+    seconds: float
+    ## The largest number of values; 0 means no limit.
+    limit: int
+    _items: {text: (T, float)} = {}
+    _lock: parallel.Lock = parallel.lock()
+    func set(key: text, value: T)
+        my._lock.use() do
+            my._items.remove(key)
+            my._items[key] = (value, time.clock() + my.seconds)
+            if my.limit > 0 and my._items.length() > my.limit
+                for k, _ in my._items
+                    my._items.remove(k)
+                    break
+    ## The value, or none when it is missing or too old.
+    func get(key: text) -> T?
+        return my._lock.get() do
+            let v = my._items.get(key)
+            if v == none
+                return none
+            if my.seconds > 0 and v.1 < time.clock()
+                my._items.remove(key)
+                return none
+            return v.0
+    ## The value; a missing one is created and remembered.
+    func get_or_add(key: text, make: () -> T) -> T
+        let v = me.get(key)
+        if v != none
+            return v
+        let n = make()
+        me.set(key, n)
+        return n
+    func remove(key: text)
+        my._lock.use(() -> my._items.remove(key))
+    func clear()
+        my._lock.use(() -> my._items.clear())
+    func length() -> int = my._items.length()
+## Creates a cache: let c = cache.new<text>(seconds: 60)
+func new<T>(seconds: float = 0.0, limit: int = 0) -> Cache<T> = Cache(seconds, limit)
