@@ -1,0 +1,81 @@
+# TLS 1.3 and certificates of Mcode OS against OpenSSL and the real authorities
+use "../../os/net/tls"
+use "../../os/net/trust"
+use binary
+use files
+use process
+use socket
+use time
+use encoding
+
+let today = int(time.now().add(days: 1).format("yyyyMMddHHmm"))
+test "the authorities of Mozilla have signed themselves correctly"
+    let n = trust.add_roots(files.read_bytes("../../os/assets/roots.bin"))
+    var good = 0
+    var kinds: {int} = {}
+    for list in trust.roots.values()
+        for c in list
+            if c.issuer == c.subject and c.key != none and trust.signed_by(c, c.key!)
+                good += 1
+                kinds.add(c.key!.kind)
+    say "    {n} read, {good} signatures checked, kinds {kinds.to_list().sort()}"
+    assert n > 100 and good >= n - 12 and kinds.length() == 3
+
+let dir = "/tmp/mctls"
+func run(c: text)
+    let r = process.run(c)
+    if not r.ok()
+        fail "{c}\n{r.errors}"
+func pem(f: text) -> bytes = encoding.from_base64(files.read(f).between("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")!.replace("\n", ""))
+func visit(port: int, host: text) -> tls.Safe
+    let c = socket.connect("127.0.0.1", port)
+    c.timeout(5)
+    let s = tls.Safe(host, today)
+    s.start()
+    var asked = false
+    while not s.closed
+        if s.outgoing.length() > 0
+            c.send(s.outgoing)
+            s.outgoing = zero_bytes(0)
+        if s.ready and not asked
+            asked = true
+            s.send(bytes("GET / HTTP/1.0\r\n\r\n"))
+            continue
+        let b = c.receive()
+        if b.is_empty()
+            break
+        s.feed(b)
+    c.close()
+    return s
+
+test "talking to OpenSSL"
+    process.run("rm -rf {dir}; mkdir -p {dir}")
+    run("openssl req -x509 -newkey rsa:2048 -nodes -keyout {dir}/ca.key -out {dir}/ca.crt -days 3650 -subj /CN=TestCA")
+    trust.add_roots(pem(dir + "/ca.crt"))
+    files.write(dir + "/san.txt", "subjectAltName=DNS:good.test,DNS:*.wild.test\n")
+    var port = 4711
+    for (kind, options, hash) in [("rsa", "-newkey rsa:2048", "sha256"), ("p256", "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1", "sha256"), ("p384", "-newkey ec -pkeyopt ec_paramgen_curve:secp384r1", "sha384")]
+        run("openssl req {options} -nodes -keyout {dir}/{kind}.key -out {dir}/{kind}.csr -subj /CN=good.test")
+        run("openssl x509 -req -in {dir}/{kind}.csr -CA {dir}/ca.crt -CAkey {dir}/ca.key -CAcreateserial -days 3000 -{hash} -extfile {dir}/san.txt -out {dir}/{kind}.crt")
+        for suite in ["TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256"]
+            port += 1
+            let id = process.start("exec openssl s_server -accept {port} -cert {dir}/{kind}.crt -key {dir}/{kind}.key -tls1_3 -ciphersuites {suite} -www -quiet")
+            time.sleep(0.25)
+            let s = visit(port, "good.test")
+            if s.problem != "" or s.warning != ""
+                say "    {kind} {suite}: {s.problem} {s.warning}"
+            assert s.problem == "" and s.warning == "" and s.cipher_name.contains(if "CHACHA" in suite then "ChaCha" else "AES")
+            assert "HTTP/1.0 200" in text(s.incoming) and s.incoming.length() > 500
+            if kind == "p256"
+                assert visit(port, "sub.wild.test").warning == "" and "belongs to good.test" in visit(port, "evil.test").warning
+            process.stop(id)
+    # an authority that nobody knows, and an old server
+    run("openssl req -x509 -newkey rsa:2048 -nodes -keyout {dir}/x.key -out {dir}/x.crt -days 30 -subj /CN=good.test -addext subjectAltName=DNS:good.test")
+    let a = process.start("exec openssl s_server -accept 4790 -cert {dir}/x.crt -key {dir}/x.key -tls1_3 -www -quiet")
+    let b = process.start("exec openssl s_server -accept 4791 -cert {dir}/x.crt -key {dir}/x.key -tls1_2 -www -quiet")
+    time.sleep(0.3)
+    assert "nobody" in visit(4790, "good.test").warning
+    let old = visit(4791, "good.test").problem
+    assert "version of TLS" in old or "older kind" in old
+    process.stop(a)
+    process.stop(b)

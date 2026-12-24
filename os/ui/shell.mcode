@@ -1,0 +1,1224 @@
+## Windows, the bar at the bottom, menus and messages
+use canvas
+use hardware
+use time
+use "theme"
+use "ui"
+use "wallpaper"
+use "../drivers/input"
+use "../system/settings"
+use "../system/storage"
+
+## What every program with a window can do.
+interface App
+    func title() -> text
+    ## The name of its tile, see theme.tiles
+    func tile() -> text
+    func draw(u: ui.Ui)
+    ## Called many times in a second; true = draw again.
+    func tick() -> bool
+    ## May the window be closed?
+    func closing() -> bool
+
+let title_height = 38
+let bar_height = 52
+let bar_gap = 8
+
+type Window
+    id: int
+    app: App
+    x: int
+    y: int
+    width: int # of the content
+    height: int
+    canvas: canvas.Canvas
+    ui: ui.Ui
+    resizable = true
+    least_width = 260
+    least_height = 160
+    minimized = false
+    maximized = false
+    dialog = false
+    dirty = true
+    born = 0
+    _old: [int] = []
+    _next_blink = 0
+
+    func full_height() -> int = my.height + title_height
+    func inside(px: int, py: int) -> bool = px >= my.x and py >= my.y and px < my.x + my.width and py < my.y + me.full_height()
+    ## Draws again as soon as possible.
+    func redraw()
+        my.dirty = true
+
+type MenuItem(label: text, action: func(), icon: text = "", hint: text = "", enabled: bool = true)
+type Menu
+    x: int
+    y: int
+    width: int
+    items: [MenuItem]
+    chosen = -1
+type Toast(title: text, message: text, icon: text, until_: int)
+type AppInfo(name: text, tile: text, words: text, open: func(), group: text = "")
+
+type State
+    width = 0
+    height = 0
+    screen: canvas.Canvas? = none
+    wall: canvas.Canvas? = none
+    soft: canvas.Canvas? = none
+    windows: [Window] = [] # the last one is on top
+    apps: [AppInfo] = []
+    openers: [([text], func(text))] = [] # endings and what opens them
+    menu: Menu? = none
+    toasts: [Toast] = []
+    launcher = false
+    search = ""
+    launcher_ui: ui.Ui? = none
+    panel = "" # "calendar", "network", "switch"
+    dirty: [(int, int, int, int)] = []
+    cursor = "arrow"
+    next_id = 1
+    # what the mouse is doing
+    drag: Window? = none
+    drag_kind = "" # "move", or edges such as "e", "se"
+    drag_x = 0
+    drag_y = 0
+    drag_box: [int] = []
+    snap: [int] = []
+    down_window: Window? = none
+    last_click = 0
+    last_x = 0
+    last_y = 0
+    bar_down = ""
+    last_frame = 0
+    frames = 0
+    switch_at = 0
+    minute = -1
+    network = "" # address, or "" without a network
+    status: [() -> text] = [] # lines for the network panel
+    power: [func(text)] = [] # "off" or "restart"
+    paused = false
+
+let state = State()
+
+func screen() -> canvas.Canvas = state.screen!
+func damage(x: int, y: int, w: int, h: int)
+    if w <= 0 or h <= 0
+        return
+    # join with an overlapping part
+    for i in 0..<state.dirty.length()
+        let (a, b, c, d) = state.dirty[i]
+        if x < a + c + 40 and a < x + w + 40 and y < b + d + 40 and b < y + h + 40
+            let nx = min(a, x)
+            let ny = min(b, y)
+            state.dirty[i] = (nx, ny, max(a + c, x + w) - nx, max(b + d, y + h) - ny)
+            return
+    state.dirty.add((x, y, w, h))
+func damage_all()
+    state.dirty.clear()
+    state.dirty.add((0, 0, state.width, state.height))
+func _damage_window(w: Window) = damage(w.x - 42, w.y - 30, w.width + 84, w.full_height() + 84)
+func work_height() -> int = state.height - bar_height - bar_gap
+
+func start(width: int, height: int)
+    state.width = width
+    state.height = height
+    state.screen = canvas.new(width, height, 0xff000000)
+    input.state.width = width
+    input.state.height = height
+    input.state.x = width // 2
+    input.state.y = height // 2
+    state.launcher_ui = ui.Ui(state.screen!, 560, 520)
+    use_settings()
+## Colors, wallpaper and mouse as the settings say.
+func use_settings()
+    let s = settings.now
+    theme.use_colors(s.dark, s.accent)
+    input.state.speed = s.mouse_speed
+    refresh_wallpaper()
+func set_mouse_speed(v: float)
+    input.state.speed = v
+func refresh_wallpaper()
+    state.wall = wallpaper.paint(settings.now.wallpaper, state.width, state.height)
+    state.soft = wallpaper.soften(state.wall!)
+    for w in state.windows
+        w.dirty = true
+    damage_all()
+
+# ------------------------------------------------ windows
+func open(app: App, width: int, height: int, resizable: bool = true, dialog: bool = false) -> Window
+    let w = min(width, state.width - 20)
+    let h = min(height, work_height() - title_height - 10)
+    let c = canvas.new(w, h + title_height)
+    let n = state.windows.filter(k -> not k.dialog).length() % 7
+    let x = if dialog then (state.width - w) // 2 else clamp((state.width - w) // 2 - 70 + n * 34, 6, max(6, state.width - w - 6))
+    let y = if dialog then max(20, (work_height() - h) // 2 - 50) else clamp((work_height() - h - title_height) // 2 - 50 + n * 28, 6, max(6, work_height() - h - title_height - 4))
+    let k = Window(state.next_id, app, x, y, w, h, c, ui.Ui(c, w, h))
+    k.resizable = resizable
+    k.dialog = dialog
+    k.born = hardware.ticks()
+    state.next_id += 1
+    let old = active()
+    state.windows.add(k)
+    if old != none
+        old!.dirty = true
+    state.launcher = false
+    state.menu = none
+    damage_all()
+    return k
+func active() -> Window?
+    let w = state.windows.last()
+    return if w == none or w!.minimized then none else w
+func focus(w: Window)
+    let old = active()
+    if state.windows.remove(w)
+        state.windows.add(w)
+    if w.minimized
+        w.minimized = false
+    if old != none and old!.id != w.id
+        old!.dirty = true
+        # what was held in the old window is let go
+        old!.ui.pressed = ""
+        old!.ui.x = -1
+    w.dirty = true
+    _damage_window(w)
+    damage(0, work_height(), state.width, state.height - work_height())
+func close(w: Window)
+    if not w.app.closing()
+        return
+    remove(w)
+func remove(w: Window)
+    state.windows.remove(w)
+    _damage_window(w)
+    damage(0, work_height(), state.width, state.height - work_height())
+    if active() != none
+        active()!.dirty = true
+func minimize(w: Window)
+    w.minimized = true
+    # it goes below all others
+    state.windows.remove(w)
+    state.windows.insert(0, w)
+    _damage_window(w)
+    damage(0, work_height(), state.width, state.height - work_height())
+    if active() != none
+        active()!.dirty = true
+func resize(w: Window, width: int, height: int)
+    let nw = max(w.least_width, width)
+    let nh = max(w.least_height, height)
+    if nw == w.width and nh == w.height
+        return
+    _damage_window(w)
+    w.width = nw
+    w.height = nh
+    w.canvas = canvas.new(nw, nh + title_height)
+    w.ui.c = w.canvas
+    w.ui.width = nw
+    w.ui.height = nh
+    w.dirty = true
+    _damage_window(w)
+func place(w: Window, x: int, y: int)
+    _damage_window(w)
+    w.x = x
+    w.y = y
+    _damage_window(w)
+func _put(w: Window, box: [int])
+    if w._old.is_empty()
+        w._old = [w.x, w.y, w.width, w.height]
+    place(w, box[0], box[1])
+    resize(w, box[2], box[3] - title_height)
+func maximize(w: Window)
+    if not w.resizable
+        return
+    if w.maximized
+        w.maximized = false
+        let o = w._old
+        w._old = []
+        place(w, o[0], o[1])
+        resize(w, o[2], o[3])
+    else
+        _put(w, [0, 0, state.width, work_height()])
+        w.maximized = true
+    w.dirty = true
+
+func toast(title: text, message: text, icon: text = "info")
+    state.toasts.add(Toast(title, message, icon, hardware.ticks() + 5000))
+    if state.toasts.length() > 3
+        state.toasts.remove_at(0)
+    damage(state.width - 400, 0, 400, 320)
+func menu(x: int, y: int, items: [MenuItem])
+    var w = 150
+    for i in items
+        w = max(w, round(theme.font.width(i.label, 13.5) + theme.font.width(i.hint, 12.0)) + 80)
+    let h = _menu_height(items)
+    state.menu = Menu(clamp(x, 4, state.width - w - 4), if y + h > state.height - 4 then max(4, y - h) else y, w, items)
+    damage_all()
+func _menu_height(items: [MenuItem]) -> int = items.map(i -> if i.label == "-" then 9 else 32).sum() + 12
+func close_menu()
+    if state.menu != none
+        state.menu = none
+        damage_all()
+
+## Opens a file with the app for its ending.
+func open_file(path: text)
+    let e = storage.ending(path)
+    for (endings, f) in state.openers
+        if e in endings
+            f(path)
+            return
+    for (endings, f) in state.openers
+        if "" in endings
+            f(path)
+            return
+
+## Opens a file as text; set by the kernel.
+let open_file_as: [func(text)] = []
+
+# ------------------------------------------------ small dialogs
+type Question
+    heading: text
+    message: text
+    buttons: [text]
+    icon: text
+    answer: func(text, text) # the button and the written text
+    value: text = ""
+    written: bool = false
+    window: Window? = none
+    done = false
+    func title() -> text = my.heading
+    func tile() -> text = ""
+    func tick() -> bool = my.written
+    func closing() -> bool
+        if not my.done
+            my.done = true
+            my.answer("", my.value)
+        return true
+    func _finish(b: text)
+        my.done = true
+        remove(my.window!)
+        my.answer(b, my.value)
+    func draw(u: ui.Ui)
+        let t = theme.now
+        u.c.circle(44, 46, 22, canvas.alpha(t.accent, 46))
+        u.icon(my.icon, 33, 35, 22, t.accent)
+        let h = u.paragraph(my.message, 84, 26, u.width - 84 - 24, 14.0)
+        if my.written
+            if u.focus == ""
+                u.focus_field("value", my.value.length())
+            my.value = u.field("value", my.value, 84, 26 + h + 8, u.width - 84 - 24)
+        var x = u.width - 20
+        for i in 0..<my.buttons.length()
+            let b = my.buttons[i]
+            let w = max(88, round(theme.bold.width(b, 13.5)) + 34)
+            x -= w
+            if u.button(b, x, u.height - 52, w, 34, if i == 0 then (if b in ["Delete", "Discard", "Empty", "End"] then "danger" else "main") else "normal") or (i == 0 and (u.submitted == "value" or (not my.written and u.shortcut("enter"))))
+                me._finish(b)
+                return
+            x -= 8
+        if u.shortcut("esc")
+            me._finish("")
+## A question with buttons; the first one is the usual answer.
+func ask(heading: text, message: text, buttons: [text], answer: func(text), icon: text = "circle-question-mark")
+    _question(Question(heading, message, buttons, icon, (b, _) -> answer(b)))
+func tell(heading: text, message: text, icon: text = "info") = _question(Question(heading, message, ["OK"], icon, (_, _) -> none_()))
+func none_()
+    pass
+## Asks for a line of text; the answer is only called when it was confirmed.
+func prompt(heading: text, message: text, value: text, button: text, answer: func(text))
+    let q = Question(heading, message, [button, "Cancel"], "pencil", (b, v) -> _confirmed(b == button, v, answer))
+    q.value = value
+    q.written = true
+    _question(q)
+func _confirmed(yes: bool, v: text, answer: func(text))
+    if yes and v.trim() != ""
+        answer(v)
+func _question(q: Question)
+    let lines = ui.wrap(theme.font, q.message, 14.0, 440 - 108).length()
+    let w = open(q, 440, 26 + lines * 21 + (if q.written then 56 else 14) + 62, false, true)
+    q.window = w
+## Is a key such as "ctrl" held down right now?
+func held(name: text) -> bool = input.state.has(name)
+## Runs something and shows a message when it goes wrong.
+func guard(f: func())
+    try
+        f()
+    catch e
+        tell("This did not work", e.message, "alert")
+
+# ------------------------------------------------ drawing
+func _draw_window(w: Window)
+    let t = theme.now
+    let c = w.canvas
+    let top = active()
+    let on = top != none and top!.id == w.id
+    w.ui.active = on
+    repeat 4
+        w.ui.again = false
+        c.origin(0, 0)
+        c.erase(t.window)
+        c.origin(0, title_height)
+        let old = c.clip(0, 0, w.width, w.height)
+        w.ui.begin()
+        try
+            w.app.draw(w.ui)
+        catch e
+            c.unclip(old)
+            c.origin(0, 0)
+            say "app {w.app.title()}: {e.message} at {e.place}"
+            state.windows.remove(w)
+            damage_all()
+            tell("{w.app.title()} was closed", "It made a mistake: {e.message}", "bug")
+            return
+        w.ui.finish()
+        c.unclip(old)
+        # the click is used up; draw again to show what it changed
+        w.ui.clicked = false
+        w.ui.released = false
+        w.ui.right = false
+        w.ui.double = false
+        w.ui.wheel = 0
+        w.ui.key = none
+        if not w.ui.again
+            break
+    c.origin(0, 0)
+    c.fill(0, 0, w.width, title_height, if on then t.title else t.title_idle)
+    c.fill(0, title_height - 1, w.width, 1, t.line)
+    var tx = 14
+    if w.app.tile() != ""
+        theme.tile(c, w.app.tile(), 11, 9, 20, if on then 255 else 150)
+        tx = 40
+    let ink = if on then t.text else t.faint
+    let room = w.width - tx - (if w.resizable then 122 else 48)
+    c.text(theme.bold, theme.bold.shorten(w.app.title(), 13.0, float(room)), float(tx), 11, 13.0, ink)
+    let hot = _title_button(w, input.state.x, input.state.y)
+    var x = w.width - 38
+    for b in ["x", "square", "minus"]
+        if b == "x" or (b == "minus" and not w.dialog) or w.resizable
+            if hot == b
+                c.round(x, 5, 32, 28, 7.0, if b == "x" then t.danger else t.hover)
+            theme.icon(c, if b == "square" and w.maximized then "copy" else b, x + 9, 12, 14, if hot == b and b == "x" then 0xffffffff else ink)
+            x -= 36
+    w.dirty = false
+    damage(w.x, w.y, w.width, w.full_height())
+func _title_button(w: Window, px: int, py: int) -> text
+    if py < w.y + 5 or py >= w.y + 33 or not w.inside(px, py) or state.menu != none or state.launcher
+        return ""
+    var x = w.x + w.width - 38
+    for b in ["x", "square", "minus"]
+        if b == "x" or (b == "minus" and not w.dialog) or w.resizable
+            if px >= x and px < x + 32
+                return b
+            x -= 36
+    return ""
+
+func _glass(c: canvas.Canvas, x: int, y: int, w: int, h: int, r: float)
+    let t = theme.now
+    c.shadow(x, y + 4, w, h, round(r), 18, canvas.alpha(t.shadow, 70))
+    # the soft wallpaper shines through
+    let p = canvas.new(w, h)
+    p.copy_part(state.soft!, x, y, w, h, 0, 0)
+    p.fill(0, 0, w, h, t.glass)
+    c.draw_round(p, x, y, r)
+    c.outline(x, y, w, h, r, if t.dark then 0x26ffffff else 0x60ffffff)
+
+## One place in the bar for every app: pinned ones first, then the others that are open.
+type Place(key: text, tile: text, name: text, windows: [Window], open: func())
+func _places() -> [Place]
+    let out: [Place] = []
+    let used: {int} = {}
+    for k in settings.now.dock
+        let a = state.apps.find_where(x -> x.tile == k)
+        if a != none
+            let ws = state.windows.filter(w -> not w.dialog and w.app.tile() == k)
+            for w in ws
+                used.add(w.id)
+            out.add(Place(k, k, a!.name, ws, a!.open))
+    for w in state.windows.copy().sort_by(x -> x.id)
+        if not w.dialog and w.id not in used
+            let same = out.find_where(p -> p.key == "open " + w.app.tile())
+            if same != none
+                same!.windows.add(w)
+            else
+                out.add(Place("open " + w.app.tile(), w.app.tile(), w.app.title(), [w], none_))
+    return out
+func _bar_y() -> int = state.height - bar_height - bar_gap + 2
+func _clock() -> time.DateTime = time.now().add(minutes: settings.now.time_offset)
+func _draw_bar(c: canvas.Canvas)
+    let t = theme.now
+    let y = _bar_y()
+    let W = state.width
+    _glass(c, bar_gap, y, W - 2 * bar_gap, bar_height - 2, 14.0)
+    let hot = _bar_part(input.state.x, input.state.y)
+    # the star opens the launcher
+    if hot == "star" or state.launcher
+        c.round(15, y + 6, 40, 38, 10.0, canvas.alpha(t.hover, if state.launcher then 230 else 150))
+    theme.star(c, 35.0, y + 25.0, 13.0, t.accent)
+    theme.star(c, 35.0, y + 25.0, 6.2, if t.dark then 0xff0e1726 else 0xffffffff)
+    c.circle(35, y + 25, 2, t.second)
+    var x = 68
+    let top = active()
+    for p in _places()
+        let on = top != none and p.windows.find_where(w -> w.id == top!.id) != none
+        if hot == p.key or on
+            c.round(x, y + 4, 44, 42, 10.0, canvas.alpha(t.hover, if on then 190 else 120))
+        theme.tile(c, p.tile, x + 6, y + 7, 32)
+        if not p.windows.is_empty()
+            let n = min(p.windows.length(), 3)
+            for i in 0..<n
+                c.round(x + 22 - n * 4 + i * 8 + (if n == 1 then -4 else 0), y + 43, if n == 1 then 14 else 6, 3, 1.5, if on then t.accent else t.soft)
+        x += 48
+    # right side
+    let d = _clock()
+    let clock = d.format(if settings.now.clock_24 then "HH:mm" else "h:mm tt")
+    let date = d.format("ddd d MMM")
+    if hot == "clock"
+        c.round(W - 112, y + 5, 96, 40, 9.0, canvas.alpha(t.hover, 140))
+    c.text(theme.bold, clock, W - 24 - theme.bold.width(clock, 13.5), y + 8, 13.5, t.text)
+    c.text(theme.font, date, W - 24 - theme.font.width(date, 12.0), y + 26, 12.0, t.soft)
+    if hot == "network"
+        c.round(W - 156, y + 7, 38, 36, 9.0, canvas.alpha(t.hover, 140))
+    theme.icon(c, if state.network == "" then "wifi-off" else "network", W - 146, y + 16, 18, if state.network == "" then t.faint else t.text)
+func _bar_part(px: int, py: int) -> text
+    let y = _bar_y()
+    if py < y or py >= y + bar_height or px < bar_gap or px >= state.width - bar_gap
+        return ""
+    if px < 60
+        return "star"
+    var x = 68
+    for p in _places()
+        if px >= x and px < x + 46
+            return p.key
+        x += 48
+    if px >= state.width - 114
+        return "clock"
+    if px >= state.width - 158
+        return "network"
+    return "bar"
+
+func _launcher_box() -> (int, int, int, int) = (bar_gap, _bar_y() - 530, 560, 520)
+func found_apps() -> [AppInfo]
+    let s = state.search.trim().lower()
+    return state.apps.filter(a -> s == "" or s in a.name.lower() or s in a.words)
+func _launch(a: AppInfo)
+    toggle_launcher(false)
+    guard(a.open)
+func toggle_launcher(on: bool)
+    state.launcher = on
+    state.panel = ""
+    state.search = ""
+    if on
+        let u = state.launcher_ui!
+        u.focus_field("search", 0)
+        u.scrolls.clear()
+    if active() != none
+        active()!.dirty = true
+    damage_all()
+func _draw_launcher(c: canvas.Canvas)
+    let t = theme.now
+    let (x0, y0, w, h) = _launcher_box()
+    _glass(c, x0, y0, w, h, 16.0)
+    let u = state.launcher_ui!
+    c.origin(x0, y0)
+    repeat 3
+        u.again = false
+        u.begin()
+        state.search = u.field("search", state.search, 20, 20, w - 40, "Search apps and files", false, 40, "search")
+        let list = found_apps()
+        var y = 78
+        let per = 5
+        let cell = (w - 40) // per
+        for i in 0..<list.length()
+            let a = list[i]
+            let ax = 20 + i % per * cell
+            let ay = y + i // per * 96
+            if ay + 90 < h - 60
+                if u.area("app {a.name}", ax, ay, cell, 92)
+                    c.origin(0, 0)
+                    _launch(a)
+                    return
+                if u.over(ax, ay, cell, 92) or (state.search != "" and i == 0)
+                    c.round(ax + 4, ay, cell - 8, 90, 10.0, canvas.alpha(t.hover, 150))
+                theme.tile(c, a.tile, ax + (cell - 46) // 2, ay + 10, 46)
+                u.text(a.name, ax + 4, ay + 64, 12.5, t.text, none, "center", cell - 8)
+        if u.submitted == "search" and not list.is_empty()
+            c.origin(0, 0)
+            _launch(list[0])
+            return
+        if state.search.trim().length() >= 2
+            y += (list.length() + per - 1) // per * 96 + 6
+            for f in _found_files()
+                if y < h - 100
+                    if u.row("file {f.path}", 20, y, w - 40, 34)
+                        c.origin(0, 0)
+                        toggle_launcher(false)
+                        guard(() -> open_file(f.path))
+                        return
+                    u.icon(if f.folder then "folder" else "file-text", 32, y + 8, 18, t.soft)
+                    u.text(f.name, 60, y + 8, 13.5, t.text, none, "left", 220)
+                    u.text(storage.parent(f.path), 290, y + 9, 12.5, t.soft, none, "left", 230)
+                    y += 36
+        c.fill(20, h - 58, w - 40, 1, canvas.alpha(t.line, 160))
+        u.text("Mcode OS", 24, h - 38, 13.0, t.soft)
+        for (i, label, icon, what) in [(0, "Shut down", "power", "off"), (1, "Restart", "rotate-ccw", "restart")]
+            if u.button(label, w - 134 - i * 116, h - 46, if i == 0 then 114 else 104, 32, "flat", icon)
+                c.origin(0, 0)
+                toggle_launcher(false)
+                power(what)
+                return
+        u.finish()
+        u.clicked = false
+        u.released = false
+        u.key = none
+        u.wheel = 0
+        if not u.again
+            break
+    c.origin(0, 0)
+let _file_cache: {text: [storage.Item]} = {}
+func _found_files() -> [storage.Item]
+    let s = state.search.trim().lower()
+    if s not in _file_cache
+        _file_cache.clear()
+        let out: [storage.Item] = []
+        func look(folder: text, depth: int)
+            if out.length() >= 5 or depth > 4
+                return
+            for i in storage.list(folder)
+                if s in i.name.lower() and out.length() < 5
+                    out.add(i)
+                if i.folder and i.path != "/Disks"
+                    look(i.path, depth + 1)
+        try
+            look("/", 0)
+        catch e
+            say e.message
+        _file_cache[s] = out
+    return _file_cache[s]
+## Asks when something is not saved, then turns the computer off.
+func power(what: text)
+    for w in state.windows.copy()
+        if not w.app.closing()
+            focus(w)
+            toast("Still open", "Close {w.app.title()} first.", "alert")
+            return
+    settings.save()
+    for f in state.power
+        f(what)
+
+func _panel_box() -> (int, int, int, int) = if state.panel == "calendar" then (state.width - 316 - bar_gap, _bar_y() - 344, 316, 334) else (state.width - 316 - bar_gap, _bar_y() - 250, 316, 240)
+func _draw_panel(c: canvas.Canvas)
+    let t = theme.now
+    let (x, y, w, h) = _panel_box()
+    _glass(c, x, y, w, h, 14.0)
+    if state.panel == "calendar"
+        let d = _clock()
+        c.text(theme.bold, d.format("HH:mm:ss"), x + 20.0, y + 14, 26.0, t.text)
+        c.text(theme.font, d.format("dddd, d MMMM yyyy"), x + 20.0, y + 50, 13.5, t.soft)
+        let first = d.start_of_month()
+        let days = d.add_months(1).start_of_month().add(days: -1).day
+        for (i, n) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].indexed()
+            c.text(theme.font, n, x + 24.0 + i * 39, y + 86, 12.0, t.faint)
+        for k in 1..days
+            let at = first.weekday() - 1 + k - 1
+            let cx = x + 32 + at % 7 * 39
+            let cy = y + 120 + at // 7 * 34
+            if k == d.day
+                c.circle(cx, cy, 15, t.accent)
+            let s = "{k}"
+            c.text(if k == d.day then theme.bold else theme.font, s, cx - theme.font.width(s, 13.5) / 2, cy - 9, 13.5, if k == d.day then t.on_accent else t.text)
+    else
+        c.text(theme.bold, "Network", x + 20.0, y + 16, 16.0, t.text)
+        var top = y + 50
+        for f in state.status
+            for l in f().split("\n")
+                let k = l.before("|")
+                c.text(theme.font, k, x + 20.0, top, 13.0, t.soft)
+                c.text(theme.mono, theme.mono.shorten(l.after("|"), 12.0, 180.0), x + 118.0, top + 1, 12.0, t.text)
+                top += 26
+
+func _draw_menu(c: canvas.Canvas, m: Menu)
+    let t = theme.now
+    let h = _menu_height(m.items)
+    c.shadow(m.x, m.y + 5, m.width, h, 10, 20, canvas.alpha(t.shadow, 110))
+    c.round(m.x, m.y, m.width, h, 10.0, t.window)
+    c.outline(m.x, m.y, m.width, h, 10.0, t.line)
+    var y = m.y + 6
+    for i in 0..<m.items.length()
+        let k = m.items[i]
+        if k.label == "-"
+            c.fill(m.x + 12, y + 4, m.width - 24, 1, t.line)
+            y += 9
+        else
+            if i == m.chosen and k.enabled
+                c.round(m.x + 5, y, m.width - 10, 32, 6.0, t.select)
+            let ink = if k.enabled then t.text else t.faint
+            if k.icon != ""
+                theme.icon(c, k.icon, m.x + 15, y + 8, 16, if k.enabled then t.soft else t.faint)
+            c.text(theme.font, k.label, m.x + 41.0, y + 7, 13.5, ink)
+            if k.hint != ""
+                c.text(theme.font, k.hint, m.x + m.width - 14 - theme.font.width(k.hint, 12.0), y + 8, 12.0, t.faint)
+            y += 32
+func _menu_item(m: Menu, px: int, py: int) -> int
+    if px < m.x or px >= m.x + m.width
+        return -1
+    var y = m.y + 6
+    for i in 0..<m.items.length()
+        let h = if m.items[i].label == "-" then 9 else 32
+        if py >= y and py < y + h
+            return if m.items[i].label == "-" then -1 else i
+        y += h
+    return -1
+
+func _draw_toasts(c: canvas.Canvas)
+    let t = theme.now
+    var y = 16
+    for k in state.toasts
+        let lines = ui.wrap(theme.font, k.message, 13.0, 270)
+        let h = 44 + lines.length() * 19
+        let x = state.width - 356
+        c.shadow(x, y + 4, 340, h, 12, 18, canvas.alpha(t.shadow, 100))
+        c.round(x, y, 340, h, 12.0, t.window)
+        c.outline(x, y, 340, h, 12.0, t.line)
+        c.round(x, y + 12, 4, h - 24, 2.0, t.accent)
+        theme.icon(c, k.icon, x + 20, y + 15, 20, t.accent)
+        c.text(theme.bold, k.title, x + 54.0, y + 12, 13.5, t.text)
+        for i in 0..<lines.length()
+            c.text(theme.font, lines[i], x + 54.0, y + 33 + i * 19, 13.0, t.soft)
+        y += h + 10
+
+let _cursors: {text: canvas.Canvas} = {}
+func _cursor(name: text) -> (canvas.Canvas, int, int)
+    if name not in _cursors
+        let p = canvas.new(32, 32)
+        func both(points: [float])
+            p.stroke(points, 5.0, 0xffffffff)
+            p.stroke(points, 2.2, 0xff10161f)
+        match name
+            "text" -> both([12.0, 6.0, 16.0, 8.0, 20.0, 6.0, canvas.pen_up, canvas.pen_up, 16.0, 8.0, 16.0, 24.0, canvas.pen_up, canvas.pen_up, 12.0, 26.0, 16.0, 24.0, 20.0, 26.0])
+            "ew" -> both([6.0, 16.0, 26.0, 16.0, canvas.pen_up, canvas.pen_up, 10.0, 12.0, 6.0, 16.0, 10.0, 20.0, canvas.pen_up, canvas.pen_up, 22.0, 12.0, 26.0, 16.0, 22.0, 20.0])
+            "ns" -> both([16.0, 6.0, 16.0, 26.0, canvas.pen_up, canvas.pen_up, 12.0, 10.0, 16.0, 6.0, 20.0, 10.0, canvas.pen_up, canvas.pen_up, 12.0, 22.0, 16.0, 26.0, 20.0, 22.0])
+            "nwse" -> both([9.0, 9.0, 23.0, 23.0, canvas.pen_up, canvas.pen_up, 9.0, 14.5, 9.0, 9.0, 14.5, 9.0, canvas.pen_up, canvas.pen_up, 23.0, 17.5, 23.0, 23.0, 17.5, 23.0])
+            "nesw" -> both([23.0, 9.0, 9.0, 23.0, canvas.pen_up, canvas.pen_up, 17.5, 9.0, 23.0, 9.0, 23.0, 14.5, canvas.pen_up, canvas.pen_up, 9.0, 17.5, 9.0, 23.0, 14.5, 23.0])
+            "cross" -> both([16.0, 5.0, 16.0, 13.0, canvas.pen_up, canvas.pen_up, 16.0, 19.0, 16.0, 27.0, canvas.pen_up, canvas.pen_up, 5.0, 16.0, 13.0, 16.0, canvas.pen_up, canvas.pen_up, 19.0, 16.0, 27.0, 16.0])
+            else ->
+                let a = [4.0, 3.0, 4.0, 21.5, 8.6, 17.2, 11.6, 24.0, 14.8, 22.6, 11.9, 16.0, 18.0, 15.6]
+                p.polygon(a.map(v -> v + 1.5), 0x38000000)
+                p.stroke(a + [4.0, 3.0], 3.2, 0xffffffff)
+                p.polygon(a, 0xff10161f)
+        _cursors[name] = p
+    return if name == "arrow" then (_cursors[name], 4, 3) else (_cursors[name], 16, 16)
+let _shown = [0, 0]
+func _covers(w: Window, x: int, y: int, a: int, b: int) -> bool = not w.minimized and w.x + 11 <= x and w.y + 11 <= y and w.x + w.width - 11 >= x + a and w.y + w.full_height() - 11 >= y + b
+## Puts everything together in the parts that have changed.
+func compose()
+    for w in state.windows.copy()
+        if w.dirty and not w.minimized
+            _draw_window(w)
+    if input.state.x != _shown[0] or input.state.y != _shown[1]
+        damage(_shown[0] - 18, _shown[1] - 18, 40, 40)
+        damage(input.state.x - 18, input.state.y - 18, 40, 40)
+        _shown[0] = input.state.x
+        _shown[1] = input.state.y
+    if state.dirty.is_empty()
+        return
+    let c = screen()
+    let t = theme.now
+    let parts = state.dirty.copy()
+    state.dirty.clear()
+    for (x0, y0, w0, h0) in parts
+        let x = max(0, x0)
+        let y = max(0, y0)
+        let w = min(state.width, x0 + w0) - x
+        let h = min(state.height, y0 + h0) - y
+        if w <= 0 or h <= 0
+            continue
+        let old = c.clip(x, y, w, h)
+        # nothing below a window that covers the whole part needs drawing
+        var from = 0
+        for i in 0..<state.windows.length()
+            if _covers(state.windows[i], x, y, w, h)
+                from = i
+        if from == 0 or state.windows.is_empty()
+            c.copy_part(state.wall!, x, y, w, h, x, y)
+        for i in from..<state.windows.length()
+            let k = state.windows[i]
+            if not k.minimized and k.x - 40 < x + w and k.y - 30 < y + h and k.x + k.width + 40 > x and k.y + k.full_height() + 50 > y
+                if k.maximized
+                    c.copy_part(k.canvas, 0, 0, k.width, k.full_height(), k.x, k.y)
+                else
+                    let on = i == state.windows.length() - 1
+                    c.shadow(k.x, k.y + (if on then 12 else 5), k.width, k.full_height(), 12, if on then 34 else 18, canvas.alpha(t.shadow, if on then (t.shadow >> 24 & 255) else (t.shadow >> 25 & 127)))
+                    c.draw_round(k.canvas, k.x, k.y, 11.0)
+                    c.outline(k.x, k.y, k.width, k.full_height(), 11.0, if t.dark then 0x30ffffff else 0x28203040)
+        if not state.snap.is_empty()
+            let s = state.snap
+            c.round(s[0] + 6, s[1] + 6, s[2] - 12, s[3] - 12, 12.0, canvas.alpha(t.accent, 60))
+            c.outline(s[0] + 6, s[1] + 6, s[2] - 12, s[3] - 12, 12.0, canvas.alpha(t.accent, 200), 2.0)
+        if y + h > work_height() - 24
+            _draw_bar(c)
+        if state.launcher
+            _draw_launcher(c)
+        if state.panel in ["calendar", "network"]
+            _draw_panel(c)
+        if state.panel == "switch"
+            _draw_switch(c)
+        if not state.toasts.is_empty()
+            _draw_toasts(c)
+        if state.menu != none
+            _draw_menu(c, state.menu!)
+        let (p, hx, hy) = _cursor(state.cursor)
+        c.draw(p, input.state.x - hx, input.state.y - hy)
+        c.unclip(old)
+        c.show(x, y, w, h)
+    state.frames += 1
+
+func _draw_switch(c: canvas.Canvas)
+    let t = theme.now
+    let ws = _switchable()
+    let w = max(1, ws.length()) * 132 + 24
+    let x = (state.width - w) // 2
+    let y = state.height // 2 - 90
+    _glass(c, x, y, w, 150, 16.0)
+    for i in 0..<ws.length()
+        let k = ws[i]
+        let kx = x + 12 + i * 132
+        if i == state.switch_at % ws.length()
+            c.round(kx + 4, y + 12, 124, 126, 10.0, canvas.alpha(t.hover, 200))
+            c.outline(kx + 4, y + 12, 124, 126, 10.0, t.accent, 1.6)
+        theme.tile(c, k.app.tile(), kx + 38, y + 26, 56)
+        let n = theme.font.shorten(k.app.title(), 12.5, 112.0)
+        c.text(theme.font, n, kx + 66 - theme.font.width(n, 12.5) / 2, y + 100, 12.5, t.text)
+func _switchable() -> [Window]
+    let out: [Window] = []
+    for i in 0..<state.windows.length()
+        let w = state.windows[state.windows.length() - 1 - i]
+        if out.length() < 8
+            out.add(w)
+    return out
+
+# ------------------------------------------------ the mouse
+func _edge(w: Window, px: int, py: int) -> text
+    if not w.resizable or w.maximized
+        return ""
+    let m = 5
+    var e = ""
+    if py >= w.y - m and py < w.y + m
+        e = "n"
+    else if py > w.y + w.full_height() - m and py <= w.y + w.full_height() + m
+        e = "s"
+    if px >= w.x - m and px < w.x + m
+        e += "w"
+    else if px > w.x + w.width - m and px <= w.x + w.width + m
+        e += "e"
+    return e
+func _near(w: Window, px: int, py: int) -> bool = px >= w.x - 5 and py >= w.y - 5 and px < w.x + w.width + 5 and py < w.y + w.full_height() + 5
+func window_at(px: int, py: int) -> Window?
+    for i in 0..<state.windows.length()
+        let w = state.windows[state.windows.length() - 1 - i]
+        if not w.minimized and (w.inside(px, py) or (_near(w, px, py) and _edge(w, px, py) != ""))
+            return w
+    return none
+func _modal(w: Window) -> bool
+    let top = active()
+    return top != none and top!.dialog and top!.id != w.id
+func _aim(w: Window)
+    w.ui.x = input.state.x - w.x
+    w.ui.y = input.state.y - w.y - title_height
+
+func mouse_moved()
+    let px = input.state.x
+    let py = input.state.y
+    if state.menu != none
+        let m = state.menu!
+        let i = _menu_item(m, px, py)
+        if i != m.chosen
+            m.chosen = i
+            damage(m.x, m.y, m.width, _menu_height(m.items))
+        state.cursor = "arrow"
+        return
+    if state.drag != none
+        _drag(state.drag!, px, py)
+        return
+    if state.launcher
+        let (x, y, w, h) = _launcher_box()
+        let u = state.launcher_ui!
+        u.x = px - x
+        u.y = py - y
+        damage(x, y, w, h)
+    if state.down_window != none
+        let w = state.down_window!
+        _aim(w)
+        w.dirty = true
+        return
+    if py >= work_height() - 4 or state.bar_down != ""
+        damage(0, work_height() - 24, state.width, state.height - work_height() + 24)
+    let w = window_at(px, py)
+    for k in state.windows
+        if (w == none or k.id != w!.id) and k.ui.x >= 0
+            k.ui.x = -1
+            k.ui.y = -1
+            k.dirty = true
+    state.cursor = "arrow"
+    if w != none and _bar_part(px, py) == ""
+        let k = w!
+        let e = _edge(k, px, py)
+        if e != "" and not _modal(k)
+            state.cursor = if e in ["n", "s"] then "ns" else if e in ["e", "w"] then "ew" else if e in ["nw", "se"] then "nwse" else "nesw"
+        else
+            _aim(k)
+            k.dirty = true
+            # the window tells which cursor it wants while it draws
+            state.cursor = k.ui.cursor
+func _drag(w: Window, px: int, py: int)
+    let b = state.drag_box
+    let dx = px - state.drag_x
+    let dy = py - state.drag_y
+    if state.drag_kind == "move"
+        if abs(dx) + abs(dy) < 4 and w.x == b[0] and w.y == b[1]
+            return
+        if w.maximized or not w._old.is_empty() # it leaves the edge in its old size
+            let o = w._old
+            w._old = []
+            w.maximized = false
+            resize(w, o[2], o[3])
+            b[0] = px - w.width * (px - b[0]) // max(1, b[2])
+        place(w, b[0] + dx, max(0, min(b[1] + dy, work_height() - 20)))
+        var s: [int] = []
+        if w.resizable
+            if px <= 1
+                s = [0, 0, state.width // 2, work_height()]
+            else if px >= state.width - 2
+                s = [state.width // 2, 0, state.width - state.width // 2, work_height()]
+            else if py <= 1
+                s = [0, 0, state.width, work_height()]
+        if s != state.snap
+            state.snap = s
+            damage_all()
+        return
+    var x = b[0]
+    var y = b[1]
+    var W = b[2]
+    var h = b[3]
+    let k = state.drag_kind
+    if "e" in k
+        W += dx
+    if "s" in k
+        h += dy
+    if "w" in k
+        let n = max(w.least_width, W - dx)
+        x += W - n
+        W = n
+    if "n" in k
+        let n = max(w.least_height, h - dy)
+        y += h - n
+        h = n
+    if x != w.x or y != w.y
+        place(w, x, y)
+    resize(w, W, h)
+
+func mouse_down(button: int)
+    let px = input.state.x
+    let py = input.state.y
+    let now = hardware.ticks()
+    let double = button == 0 and now - state.last_click < 400 and abs(px - state.last_x) + abs(py - state.last_y) < 8
+    state.last_click = if double then 0 else now
+    state.last_x = px
+    state.last_y = py
+    if state.menu != none
+        let m = state.menu!
+        let i = _menu_item(m, px, py)
+        let inside = px >= m.x and px < m.x + m.width and py >= m.y and py < m.y + _menu_height(m.items)
+        if i >= 0 and m.items[i].enabled
+            close_menu()
+            guard(m.items[i].action)
+        else if not inside
+            close_menu()
+        return
+    if state.launcher
+        let (x, y, w, h) = _launcher_box()
+        if px >= x and px < x + w and py >= y and py < y + h
+            let u = state.launcher_ui!
+            u.x = px - x
+            u.y = py - y
+            u.clicked = button == 0
+            u.down = true
+            damage(x, y, w, h)
+            return
+        toggle_launcher(false)
+        if _bar_part(px, py) == "star"
+            return
+    if state.panel != ""
+        let (x, y, w, h) = _panel_box()
+        if px >= x and px < x + w and py >= y and py < y + h
+            return
+        let p = _bar_part(px, py)
+        state.panel = ""
+        damage_all()
+        if p == "clock" or p == "network"
+            return
+    let part = _bar_part(px, py)
+    if part != ""
+        _bar_click(part, button)
+        return
+    let w = window_at(px, py)
+    if w == none
+        if button == 1
+            _desktop_menu(px, py)
+        return
+    let k = w!
+    if _modal(k)
+        return
+    if active() == none or active()!.id != k.id
+        focus(k)
+    if button == 0
+        let e = _edge(k, px, py)
+        if e != ""
+            state.drag = k
+            state.drag_kind = e
+            state.drag_x = px
+            state.drag_y = py
+            state.drag_box = [k.x, k.y, k.width, k.height]
+            return
+        if py < k.y + title_height
+            match _title_button(k, px, py)
+                "x" -> close(k)
+                "square" -> maximize(k)
+                "minus" -> minimize(k)
+                else ->
+                    if double
+                        maximize(k)
+                    else
+                        state.drag = k
+                        state.drag_kind = "move"
+                        state.drag_x = px
+                        state.drag_y = py
+                        state.drag_box = [k.x, k.y, k.width, k.height]
+            return
+    _aim(k)
+    if button == 0
+        k.ui.clicked = true
+        k.ui.down = true
+        k.ui.double = double
+        state.down_window = k
+    else if button == 1
+        k.ui.right = true
+    k.dirty = true
+
+func mouse_up(button: int)
+    if button != 0
+        return
+    if state.launcher
+        let u = state.launcher_ui!
+        u.released = true
+        u.down = false
+        let (x, y, w, h) = _launcher_box()
+        damage(x, y, w, h)
+    if state.drag != none
+        let w = state.drag!
+        state.drag = none
+        if not state.snap.is_empty()
+            let s = state.snap
+            state.snap = []
+            if s[2] == state.width
+                maximize(w)
+            else
+                _put(w, s)
+            damage_all()
+        return
+    if state.down_window != none
+        let w = state.down_window!
+        state.down_window = none
+        _aim(w)
+        w.ui.released = true
+        w.ui.down = false
+        w.dirty = true
+func mouse_wheel(n: int)
+    let w = window_at(input.state.x, input.state.y)
+    if w != none and state.menu == none and not state.launcher and not _modal(w!)
+        _aim(w!)
+        w!.ui.wheel += n
+        w!.dirty = true
+
+func _bar_click(part: text, button: int)
+    match part
+        "star" -> toggle_launcher(true)
+        "clock" ->
+            state.panel = "calendar"
+            damage_all()
+        "network" ->
+            state.panel = "network"
+            damage_all()
+        "bar" -> pass
+        else ->
+            let p = _places().find_where(x -> x.key == part)
+            if p == none
+                return
+            let k = p!
+            if button == 1
+                _place_menu(k)
+            else if k.windows.is_empty()
+                guard(k.open)
+            else
+                let top = active()
+                let on = top != none and k.windows.find_where(w -> w.id == top!.id) != none
+                if on and k.windows.length() == 1
+                    minimize(k.windows[0])
+                else
+                    focus(k.windows[0])
+func _place_menu(p: Place)
+    let items: [MenuItem] = []
+    for w in p.windows
+        items.add(MenuItem(theme.font.shorten(w.app.title(), 13.5, 220.0), () -> focus(w), "app-window"))
+    if not p.windows.is_empty()
+        items.add(MenuItem("-", none_))
+    let info = state.apps.find_where(a -> a.tile == p.tile)
+    if info != none
+        items.add(MenuItem("New window", info!.open, "plus"))
+        let pinned = p.tile in settings.now.dock
+        items.add(MenuItem(if pinned then "Remove from the bar" else "Keep in the bar", () -> _pin(p.tile, not pinned), "star"))
+    if not p.windows.is_empty()
+        items.add(MenuItem("Close", () -> _close_all(p.windows), "x"))
+    menu(input.state.x - 20, _bar_y() - _menu_height(items) - 6, items)
+func _close_all(ws: [Window])
+    for w in ws
+        close(w)
+func _pin(tile: text, on: bool)
+    if on
+        settings.now.dock.add(tile)
+    else
+        settings.now.dock.remove(tile)
+    settings.save()
+    damage_all()
+let desktop_items: [MenuItem] = []
+func _desktop_menu(px: int, py: int) = menu(px, py, desktop_items)
+
+# ------------------------------------------------ the keyboard
+func key_pressed(k: input.Key)
+    let c = k.combo()
+    if state.menu != none
+        let m = state.menu!
+        let n = m.items.length()
+        match k.name
+            "esc" -> close_menu()
+            "down", "up" ->
+                var i = m.chosen
+                repeat n
+                    i = (i + (if k.name == "down" then 1 else n - 1) + (if i < 0 and k.name == "up" then 1 else 0)) % n
+                    if m.items[i].label != "-" and m.items[i].enabled
+                        break
+                m.chosen = i
+                damage(m.x, m.y, m.width, _menu_height(m.items))
+            "enter" ->
+                if m.chosen >= 0 and m.items[m.chosen].enabled
+                    close_menu()
+                    guard(m.items[m.chosen].action)
+            else -> pass
+        return
+    if c == "alt+tab" or c == "alt+shift+tab"
+        let ws = _switchable()
+        if ws.length() > 1
+            if state.panel != "switch"
+                state.switch_at = 0
+                state.panel = "switch"
+            state.switch_at += if k.shift then ws.length() - 1 else 1
+            damage_all()
+        return
+    if c == "ctrl+esc" or c == "super+s"
+        toggle_launcher(not state.launcher)
+        return
+    if state.launcher and state.launcher_ui!.key != none
+        # the key before has not been used yet: letters that come quickly must not get lost
+        let (x, y, w, h) = _launcher_box()
+        damage(x, y, w, h)
+        compose()
+    if state.launcher
+        if k.name == "esc"
+            toggle_launcher(false)
+            return
+        state.launcher_ui!.key = k
+        let (x, y, w, h) = _launcher_box()
+        damage(x, y, w, h)
+        return
+    if k.name == "esc" and state.panel != ""
+        state.panel = ""
+        damage_all()
+        return
+    let a = active()
+    match c
+        "super+d" ->
+            for w in state.windows.copy()
+                if not w.dialog
+                    minimize(w)
+            return
+        "super+l" -> return
+        "super+e" -> return run_app("files")
+        "super+r" -> return run_app("terminal")
+        "super+i" -> return run_app("settings")
+        else -> pass
+    if a == none
+        return
+    let w = a!
+    match c
+        "alt+f4", "super+q" -> close(w)
+        "super+up" -> maximize(w)
+        "super+left" -> if w.resizable then _put(w, [0, 0, state.width // 2, work_height()]) else none_()
+        "super+right" -> if w.resizable then _put(w, [state.width // 2, 0, state.width - state.width // 2, work_height()]) else none_()
+        "super+down" -> if w.maximized then maximize(w) else minimize(w)
+        else ->
+            w.ui.key = k
+            # letters that come quickly must not get lost
+            _draw_window(w)
+func run_app(tile: text)
+    let a = state.apps.find_where(x -> x.tile == tile)
+    if a != none
+        guard(a!.open)
+let _super = [false]
+func key_released(name: text)
+    if name == "alt" and state.panel == "switch"
+        let ws = _switchable()
+        state.panel = ""
+        damage_all()
+        if not ws.is_empty()
+            focus(ws[state.switch_at % ws.length()])
+    if name == "super" and _super[0]
+        toggle_launcher(not state.launcher)
+    _super[0] = false
+func handle(e: input.Event)
+    match e
+        Press(k) ->
+            if k.name != "super"
+                _super[0] = false
+            else if not k.again
+                _super[0] = true
+            if k.name not in ["shift", "ctrl", "alt", "super", "caps"]
+                key_pressed(k)
+        Release(n) -> key_released(n)
+        Move -> mouse_moved()
+        Down(b) -> mouse_down(b)
+        Up(b) -> mouse_up(b)
+        Wheel(n) -> mouse_wheel(n)
+
+## Called in every round of the kernel; draws at most 60 pictures a second.
+func tick()
+    let now = hardware.ticks()
+    if now - state.last_frame < 16
+        return
+    state.last_frame = now
+    for w in state.windows.copy()
+        if w.app.tick()
+            w.dirty = true
+        if w.ui.focus != "" and w.ui.active and now // 530 != w._next_blink
+            w._next_blink = now // 530
+            w.dirty = true
+    let m = _clock().minute
+    if m != state.minute or (state.panel == "calendar" and now % 1000 < 20)
+        state.minute = m
+        damage(state.width - 330, work_height() - 344, 330, 420)
+    if state.launcher and now // 530 != _blink[0]
+        _blink[0] = now // 530
+        let (x, y, w, _) = _launcher_box()
+        damage(x, y, w, 70)
+    let left = state.toasts.filter(t -> t.until_ > now)
+    if left.length() != state.toasts.length()
+        state.toasts = left
+        damage(state.width - 400, 0, 400, 320)
+    compose()
+let _blink = [0]

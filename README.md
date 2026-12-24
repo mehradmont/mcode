@@ -1,6 +1,6 @@
 # Mcode
 
-A programming language that reads almost like English and compiles to small, fast Windows programs (`.exe`, 64-bit). It comes with 62 libraries and its own editor, Mcode Studio (English and Persian).
+A programming language that reads almost like English and compiles to small, fast Windows programs (`.exe`, 64-bit). It comes with 65 libraries and its own editor, Mcode Studio (English and Persian).
 
 ```mcode
 use json
@@ -43,6 +43,7 @@ For VS Code the installer adds the extension by itself. It is also available alo
 | `mcode check app.mcode` | Only looks for mistakes (`--json` for tools) |
 | `mcode new gui my_app` | New project: console, gui, game, web, api, desktop |
 | `mcode libs`, `mcode libs json` | Lists the libraries, or explains one |
+| `mcode build main.mcode --os -o disk.vdi` | Makes a system that starts without Windows |
 
 The tutorial is in Mcode Studio under "Learn", and in `docs/guide.en.md` and `docs/guide.fa.md`.
 
@@ -56,7 +57,14 @@ The tutorial is in Mcode Studio under "Learn", and in `docs/guide.en.md` and `do
 | Security | crypto, password |
 | Data and science | database (SQLite), table, stats, matrix, ml, chart, graph, geometry, bigint, decimal |
 | Windows programs | gui, game, sound, desktop, clipboard, registry |
-| Media and files | image, color, qr, pdf, zip, compress |
+| Media and files | image, color, qr, pdf, zip, compress, binary |
+| Without an operating system | hardware, canvas |
+
+## Mcode OS
+
+![Mcode OS](os/screenshot.png)
+
+A small operating system for 64-bit PCs, written in Mcode: desktop, files, network, a browser and apps, and it runs simple 64-bit programs for Windows. Download [McodeOS.zip](https://github.com/mehradmont/mcode/raw/main/download/McodeOS.zip) and follow [os/README.md](os/README.md).
 
 ## How it works
 

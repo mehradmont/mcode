@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"mcode/lang"
@@ -241,9 +242,21 @@ func cmdRun(a []string) int {
 
 func cmdBuild(a []string) int {
 	var file, out, icon string
-	win, console := false, false
+	win, console, bare, size, disk := false, false, false, 256, ""
 	for i := 0; i < len(a); i++ {
 		switch {
+		case a[i] == "--os":
+			bare = true
+		case a[i] == "--size" && i+1 < len(a):
+			i++
+			size, _ = strconv.Atoi(a[i])
+			if size < 48 || size > 4096 {
+				fmt.Fprintln(os.Stderr, "--size needs a number of MB from 48 to 4096")
+				return 2
+			}
+		case a[i] == "--disk" && i+1 < len(a):
+			i++
+			disk = a[i]
 		case a[i] == "-o" && i+1 < len(a):
 			i++
 			out = a[i]
@@ -268,7 +281,12 @@ func cmdBuild(a []string) int {
 	b.windowed = win
 	b.console = console
 	b.icon = icon
-	if out == "" {
+	b.bare, b.size, b.disk = bare, size, disk
+	if bare {
+		if out == "" {
+			out = strings.TrimSuffix(filepath.Base(file), ".mcode") + ".img"
+		}
+	} else if out == "" {
 		out = strings.TrimSuffix(filepath.Base(file), ".mcode") + exeSuffix
 	} else if exeSuffix != "" && filepath.Ext(out) == "" {
 		out += exeSuffix

@@ -1,0 +1,732 @@
+## USB (xHCI): keyboards, mice, tablets, disks and hubs
+use hardware
+use binary
+use "pci"
+use "input"
+use "drive"
+
+let _page = 4096
+## A round list of 16-byte messages between the driver and the controller.
+type Ring
+    base: int
+    at = 0
+    turn = 1
+    func init()
+        hardware.write(my.base + 255 * 16, my.base, 8) # the end leads back to the start
+        hardware.write(my.base + 255 * 16 + 12, 6 << 10 | 2)
+    ## Adds a message and returns its address.
+    func add(low: int, status: int, control: int) -> int
+        let p = my.base + my.at * 16
+        hardware.write(p, low, 8)
+        hardware.write(p + 8, status)
+        hardware.write(p + 12, control | my.turn)
+        my.at += 1
+        if my.at == 255
+            hardware.write(my.base + 255 * 16 + 12, 6 << 10 | 2 | my.turn)
+            my.at = 0
+            my.turn = 1 - my.turn
+        return p
+func _ring() -> Ring = Ring(hardware.allocate(_page))
+
+## One value inside of a report: a button, a movement, a key.
+type Part(page: int, usage: int, last: int, at: int, size: int, count: int, low: int, high: int, moves: bool, list: bool, report: int)
+type Gadget
+    host: Host
+    slot: int
+    speed: int # 1 full, 2 low, 3 high, 4 and more super
+    port: int
+    route: int
+    depth: int
+    context: int
+    control: Ring
+    ends: {int: Ring} = {} # ring of every end point
+    name: text = ""
+    kind: text = "" # keyboard, pointer, disk, hub
+    buffer = 0
+    size = 0
+    pipe = 0
+    parts: [Part] = []
+    reports = false
+    old: bytes = zero_bytes(0)
+    done: {int: (int, int)} = {} # finished transfers: address -> code, rest
+    gone = false
+    id_parent = 0
+    input = 0 # where changes are described for the controller
+    translator = 0
+    highest = 1
+    hub_ports = 0
+    ## Asks the device over its first end point; returns the bytes it sent, or none.
+    func ask(kind: int, what: int, value: int, index: int, count: int, data: bytes = zero_bytes(0)) -> bytes?
+        let h = my.host
+        let inward = kind & 0x80 != 0
+        if data.length() > 0
+            hardware.store(h.shared, data, 0, data.length())
+        my.control.add(kind | what << 8 | value << 16 | index << 32 | count << 48, 8, 2 << 10 | 0x40 | (if count == 0 then 0 else if inward then 3 << 16 else 2 << 16))
+        if count > 0
+            my.control.add(h.shared, count, 3 << 10 | (if inward then 1 << 16 | 4 else 0))
+        let last = my.control.add(0, 0, 4 << 10 | 0x20 | (if inward and count > 0 then 0 else 1 << 16))
+        h.ring_bell(my.slot, 1)
+        let r = h.wait_for(me, last, 1000)
+        if r == none or r!.0 not in [1, 13]
+            if r != none
+                h.repair(me, 1, my.control)
+            return none
+        let out = zero_bytes(count)
+        if inward and count > 0
+            hardware.load(h.shared, out, 0, count)
+        return out
+    ## Moves data through a bulk end point.
+    func move(end: int, address: int, count: int) -> int
+        let ring = my.ends[end]
+        var at = 0
+        var last = 0
+        while at < count or count == 0
+            let n = min(count - at, 65536 - (address + at & 0xffff))
+            let more = at + n < count
+            last = ring.add(address + at, n, 1 << 10 | (if more then 0x10 else 0x20) | 4)
+            at += n
+            if count == 0
+                break
+        my.host.ring_bell(my.slot, end)
+        let r = my.host.wait_for(me, last, 5000)
+        if r == none
+            return -1
+        if r!.0 not in [1, 13]
+            my.host.repair(me, end, ring)
+            me.ask(2, 1, 0, end // 2 | (if end & 1 == 1 then 0x80 else 0), 0) # clear the halt
+            return -2
+        return count - r!.1
+    ## Listens for reports of a keyboard or mouse. Sixteen may come before anybody
+    ## has time to look at them, so that quick typing is never lost.
+    func listen(count: int = 1)
+        repeat count
+            my.ends[my.pipe].add(my.buffer + my._asked % 16 * 64, my.size, 1 << 10 | 0x20 | 4)
+            my._asked += 1
+        my.host.ring_bell(my.slot, my.pipe)
+    _asked = 0
+    seen = 0 # reports that were read
+
+type Host
+    base: int
+    ops = 0
+    bells = 0
+    runtime = 0
+    step = 32 # size of a context
+    slots = 0
+    ports = 0
+    commands: Ring
+    events: int
+    at = 0
+    turn = 1
+    table: int
+    shared: int # one buffer for questions
+    gadgets: {int: Gadget} = {}
+    answers: {int: (int, int)} = {} # finished commands: address -> code, slot
+    waiting: {int: int} = {} # ports to look at, and when
+    busy = false
+    func ring_bell(slot: int, end: int) = hardware.write(my.bells + slot * 4, end)
+    func start() -> bool
+        let b = my.base
+        my.ops = b + hardware.read(b, 1)
+        my.bells = b + (hardware.read(b + 0x14) & ~3)
+        my.runtime = b + (hardware.read(b + 0x18) & ~31)
+        let one = hardware.read(b + 4)
+        let two = hardware.read(b + 8)
+        let three = hardware.read(b + 0x10)
+        my.slots = one & 255
+        my.ports = one >> 24
+        my.step = if three & 4 != 0 then 64 else 32
+        # the firmware has to let go of the controller
+        var e = three >> 16
+        var p = b + e * 4
+        while e != 0
+            let v = hardware.read(p)
+            if v & 255 == 1
+                hardware.write(p, v | 1 << 24)
+                let end = hardware.micros() + 500000
+                while hardware.read(p) & 1 << 16 != 0 and hardware.micros() < end
+                    pass
+                hardware.write(p + 4, 0xE0000000)
+            e = v >> 8 & 255
+            p += e * 4
+        hardware.write(my.ops, hardware.read(my.ops) & ~1)
+        if not me._until(my.ops + 4, 1, 1, 100000)
+            return false
+        hardware.write(my.ops, 2)
+        hardware.pause(1000)
+        if not me._until(my.ops, 2, 0, 500000) or not me._until(my.ops + 4, 1 << 11, 0, 500000)
+            return false
+        hardware.write(my.ops + 0x38, my.slots)
+        let spare = (two >> 21 & 31) << 5 | two >> 27
+        if spare > 0
+            let list = hardware.allocate(spare * 8)
+            for i in 0..<spare
+                hardware.write(list + i * 8, hardware.allocate(_page), 8)
+            hardware.write(my.table, list, 8)
+        hardware.write(my.ops + 0x30, my.table, 8)
+        hardware.write(my.ops + 0x18, my.commands.base | 1, 8)
+        let segments = hardware.allocate(64)
+        hardware.write(segments, my.events, 8)
+        hardware.write(segments + 8, 256)
+        hardware.write(my.runtime + 0x28, 1)
+        hardware.write(my.runtime + 0x38, my.events | 8, 8)
+        hardware.write(my.runtime + 0x30, segments, 8)
+        hardware.write(my.ops, hardware.read(my.ops) | 1)
+        if not me._until(my.ops + 4, 1, 0, 100000)
+            return false
+        for i in 1..my.ports
+            let r = my.ops + 0x3F0 + i * 16
+            hardware.write(r, 1 << 9) # power
+            my.waiting[i] = hardware.ticks() + 20
+        return true
+    func _until(at: int, mask: int, value: int, limit: int) -> bool
+        let end = hardware.micros() + limit
+        while hardware.micros() < end
+            if hardware.read(at) & mask == value
+                return true
+        return false
+    ## Reads what the controller tells. Reports of keyboards and mice are handled at once.
+    func poll()
+        repeat 256
+            let p = my.events + my.at * 16
+            let c = hardware.read(p + 12)
+            if c & 1 != my.turn
+                break
+            let low = hardware.read(p, 8)
+            let status = hardware.read(p + 8)
+            my.at += 1
+            if my.at == 256
+                my.at = 0
+                my.turn = 1 - my.turn
+            hardware.write(my.runtime + 0x38, my.events + my.at * 16 | 8, 8)
+            match c >> 10 & 63
+                32 ->
+                    let g = my.gadgets.get(c >> 24)
+                    if g != none
+                        let end = c >> 16 & 31
+                        if end == g!.pipe and g!.kind != "disk"
+                            _report(g!, status >> 24, status & 0xffffff)
+                        else
+                            g!.done[low] = (status >> 24, status & 0xffffff)
+                33 -> my.answers[low] = (status >> 24, c >> 24)
+                34 -> my.waiting[low >> 24 & 255] = hardware.ticks() + 100
+                else -> pass
+    func wait_for(g: Gadget, at: int, limit: int) -> (int, int)?
+        let end = hardware.ticks() + limit
+        while hardware.ticks() < end
+            me.poll()
+            # an error stops at the message that caused it, which may be an earlier one
+            if not g.done.is_empty()
+                let r = g.done.get(at)
+                let any = r or g.done.values()[0]
+                if r != none or any.0 not in [1, 13]
+                    g.done.clear()
+                    return any
+        return none
+    func command(low: int, control: int) -> (int, int)
+        let p = my.commands.add(low, 0, control)
+        me.ring_bell(0, 0)
+        let end = hardware.ticks() + 1000
+        while hardware.ticks() < end
+            me.poll()
+            if p in my.answers
+                let r = my.answers[p]
+                my.answers.clear()
+                return r
+        return (-1, 0)
+    ## After an error an end point stands still until it is told to go on.
+    func repair(g: Gadget, end: int, ring: Ring)
+        me.command(0, 14 << 10 | end << 16 | g.slot << 24)
+        me.command(ring.base + ring.at * 16 | ring.turn, 16 << 10 | end << 16 | g.slot << 24)
+        g.done.clear()
+
+    ## Looks at the ports where something changed.
+    func tick()
+        me.poll()
+        if my.waiting.is_empty() or my.busy
+            return
+        let now = hardware.ticks()
+        for port, when in my.waiting.copy()
+            if now < when
+                continue
+            my.waiting.remove(port)
+            my.busy = true
+            try
+                me._look(port)
+            catch e
+                say "usb: {e.message}"
+            my.busy = false
+            return
+    func _look(port: int)
+        let r = my.ops + 0x3F0 + port * 16
+        var v = hardware.read(r)
+        let keep = 1 << 9
+        hardware.write(r, keep | v & 0xFE0000) # clear the marks of changes
+        let known = my.gadgets.values().find_where(g -> g.port == port and g.route == 0)
+        if v & 1 == 0
+            if known != none
+                me.forget(known!)
+            return
+        if known != none
+            return
+        if v & 2 == 0
+            hardware.write(r, keep | 16)
+            if not me._until(r, 1 << 21, 1 << 21, 300000)
+                return
+            hardware.write(r, keep | 1 << 21)
+            hardware.pause(15000)
+            v = hardware.read(r)
+        if v & 2 != 0
+            me.connect(port, v >> 10 & 15, 0, 0, none, 0)
+    func forget(g: Gadget)
+        say "usb: {g.name} was removed"
+        g.gone = true
+        for k in my.gadgets.values()
+            if k.id_parent == g.slot
+                me.forget(k)
+        my.gadgets.remove(g.slot)
+        me.command(0, 10 << 10 | g.slot << 24)
+    ## Gets to know a new device.
+    func connect(port: int, speed: int, route: int, depth: int, hub: Gadget?, hub_port: int)
+        let (code, slot) = me.command(0, 9 << 10)
+        if code != 1 or slot == 0
+            return
+        let g = Gadget(me, slot, speed, port, route, depth, hardware.allocate(_page), _ring())
+        g.id_parent = if hub == none then 0 else hub!.slot
+        hardware.write(my.table + slot * 8, g.context, 8)
+        let first = if speed >= 4 then 512 else if speed == 3 then 64 else 8
+        let c = hardware.allocate(_page)
+        g.input = c
+        hardware.write(c + 4, 3)
+        var tt = 0
+        if hub != none and speed <= 2 # slow devices behind a fast hub
+            let h = hub!
+            tt = if h.speed == 3 then h.slot | hub_port << 8 else h.translator
+        g.translator = tt
+        hardware.write(c + my.step, route | speed << 20 | 1 << 27)
+        hardware.write(c + my.step + 4, port << 16)
+        hardware.write(c + my.step + 8, tt)
+        let e = c + my.step * 2
+        hardware.write(e + 4, 3 << 1 | 4 << 3 | first << 16)
+        hardware.write(e + 8, g.control.base | 1, 8)
+        hardware.write(e + 16, 8)
+        my.gadgets[slot] = g
+        if me.command(c, 11 << 10 | slot << 24).0 != 1
+            my.gadgets.remove(slot)
+            me.command(0, 10 << 10 | slot << 24)
+            return
+        hardware.pause(5000)
+        let start = g.ask(0x80, 6, 0x100, 0, 8)
+        if start == none
+            return
+        let size = if speed >= 4 then 512 else start![7]
+        if size != first and size >= 8
+            hardware.write(c + 4, 2)
+            hardware.write(e + 4, 3 << 1 | 4 << 3 | size << 16)
+            me.command(c, 13 << 10 | slot << 24)
+        let about = g.ask(0x80, 6, 0x100, 0, 18)
+        let head = g.ask(0x80, 6, 0x200, 0, 9)
+        if about == none or head == none
+            return
+        let d = about!
+        g.name = _text(g, d[15])
+        if g.name == ""
+            g.name = "{d.u16(8):04x}:{d.u16(10):04x}"
+        let all = g.ask(0x80, 6, 0x200, 0, min(head!.u16(2), 2048))
+        if all != none
+            _set_up(g, all!)
+    ## Opens an end point: 2 bulk out, 6 bulk in, 7 reports.
+    func open_end(g: Gadget, address: int, kind: int, size: int, interval: int) -> int
+        let end = (address & 15) * 2 + (if address & 128 != 0 then 1 else 0)
+        let c = g.input
+        let ring = _ring()
+        g.ends[end] = ring
+        g.highest = max(g.highest, end)
+        # the slot must know how many end points there are
+        for i in 0..<my.step // 4
+            hardware.write(c + my.step + i * 4, hardware.read(g.context + i * 4))
+        let s = hardware.read(c + my.step)
+        hardware.write(c + my.step, s & 0x07ffffff | g.highest << 27)
+        hardware.write(c + my.step + 12, 0)
+        hardware.write(c, 0)
+        hardware.write(c + 4, 1 | 1 << end)
+        let e = c + my.step * (end + 1)
+        var step = interval
+        if kind == 7
+            step = if g.speed >= 3 then clamp(interval - 1, 0, 15) else 3 + _power(interval)
+        hardware.write(e, (if kind == 7 then step << 16 else 0))
+        hardware.write(e + 4, 3 << 1 | kind << 3 | (size & 0x7ff) << 16)
+        hardware.write(e + 8, ring.base | 1, 8)
+        hardware.write(e + 16, (if kind == 7 then size | size << 16 else 1024))
+        if me.command(c, 12 << 10 | g.slot << 24).0 != 1
+            return 0
+        return end
+func _power(n: int) -> int
+    var p = 0
+    while 1 << (p + 1) <= n
+        p += 1
+    return p
+func _text(g: Gadget, n: int) -> text
+    if n == 0
+        return ""
+    let b = g.ask(0x80, 6, 0x300 | n, 0x409, 255)
+    if b == none or b![0] < 4
+        return ""
+    return [char(b!.u16(i)) for i in 2..<b![0] if i % 2 == 0 and b!.u16(i) >= 32 and b!.u16(i) < 0xD800].join("").trim()
+
+let hosts: [Host] = []
+let drives: [Disk] = []
+let on_drive: [func(Disk)] = [] # called for a disk that is plugged in later
+func _set_up(g: Gadget, c: bytes)
+    let h = g.host
+    g.ask(0, 9, c[5], 0, 0)
+    var at = 0
+    var face = (0, 0, 0, 0) # number, class, kind, way of speaking
+    var found = 0
+    var report_size = 0
+    var bulk_in = 0
+    var bulk_out = 0
+    while at + 2 <= c.length() and c[at] > 1
+        match c[at + 1]
+            4 -> face = (c[at + 2], c[at + 5], c[at + 6], c[at + 7])
+            0x21 -> report_size = c.u16(at + 7)
+            5 ->
+                let address = c[at + 2]
+                let kind = c[at + 3] & 3
+                let size = c.u16(at + 4)
+                if face.1 == 3 and kind == 3 and address & 128 != 0 and g.kind == ""
+                    g.size = min(size, 64)
+                    g.pipe = h.open_end(g, address, 7, size, c[at + 6])
+                    g.buffer = hardware.allocate(_page)
+                    if face.3 == 1
+                        g.ask(0x21, 0x0B, 0, face.0, 0) # keyboards speak their simple language
+                        g.kind = "keyboard"
+                    else
+                        g.ask(0x21, 0x0B, 1, face.0, 0)
+                        let r = g.ask(0x81, 6, 0x2200, face.0, min(report_size, 1024))
+                        if r != none
+                            _read_parts(g, r!)
+                        g.kind = if g.parts.any(p -> p.page == 1 and p.usage == 0x30) then "pointer" else "other"
+                    g.ask(0x21, 0x0A, 0, face.0, 0)
+                    if g.pipe != 0 and g.kind != "other"
+                        g.listen(16)
+                        found += 1
+                        say "usb: {g.kind} {g.name}"
+                else if face.1 == 8 and face.3 == 0x50 and kind == 2
+                    if address & 128 != 0
+                        bulk_in = h.open_end(g, address, 6, size, 0)
+                    else
+                        bulk_out = h.open_end(g, address, 2, size, 0)
+                    if bulk_in != 0 and bulk_out != 0 and g.kind == ""
+                        g.kind = "disk"
+                        let d = Disk(g, bulk_in, bulk_out, hardware.allocate(65536 + _page))
+                        if d.start()
+                            drives.add(d)
+                            for f in on_drive
+                                f(d)
+                else if face.1 == 9 and g.kind == ""
+                    g.kind = "hub"
+                    say "usb: hub {g.name}"
+                    _hub(g)
+            else -> pass
+        at += c[at]
+## A hub: devices behind it get to know the controller one after the other.
+func _hub(g: Gadget)
+    let h = g.host
+    if g.speed >= 4
+        g.ask(0x20, 12, g.depth, 0, 0)
+    let d = g.ask(0xA0, 6, if g.speed >= 4 then 0x2A00 else 0x2900, 0, 8)
+    if d == none
+        return
+    let n = d![2]
+    # the controller must know that this is a hub
+    let c = g.input
+    for i in 0..<h.step // 4
+        hardware.write(c + h.step + i * 4, hardware.read(g.context + i * 4))
+    hardware.write(c, 0)
+    hardware.write(c + 4, 1)
+    hardware.write(c + h.step, hardware.read(c + h.step) | 1 << 26)
+    hardware.write(c + h.step + 4, hardware.read(c + h.step + 4) & 0xffffff | n << 24)
+    hardware.write(c + h.step + 12, 0)
+    h.command(c, 12 << 10 | g.slot << 24)
+    g.hub_ports = n
+    for i in 1..n
+        g.ask(0x23, 3, 8, i, 0) # power
+    hardware.pause(100000)
+    _look_at_hub(g)
+func _look_at_hub(g: Gadget)
+    let h = g.host
+    for i in 1..g.hub_ports
+        let s = g.ask(0xA3, 0, 0, i, 4)
+        if s == none
+            return
+        let v = s!.u32(0)
+        let route = g.route | min(i, 15) << (4 * g.depth)
+        let known = h.gadgets.values().find_where(k -> k.port == g.port and k.route == route and k.route != 0)
+        if v & 1 == 0
+            if known != none
+                h.forget(known!)
+            continue
+        if known != none
+            continue
+        g.ask(0x23, 3, 4, i, 0) # reset
+        var speed = 0
+        repeat 20
+            hardware.pause(15000)
+            let k = g.ask(0xA3, 0, 0, i, 4)
+            if k != none and k!.u32(0) & 0x100000 != 0
+                let w = k!.u32(0)
+                speed = if g.speed >= 4 then 4 else if w & 0x200 != 0 then 2 else if w & 0x400 != 0 then 3 else 1
+                break
+        for f in [20, 16]
+            g.ask(0x23, 1, f, i, 0)
+        if speed > 0
+            h.connect(g.port, speed, route, g.depth + 1, g, i)
+
+# ------------------------------------------------ reports of keyboards, mice and tablets
+## Reads the description of the reports: which bits mean what.
+func _read_parts(g: Gadget, b: bytes)
+    var at = 0
+    var page = 0
+    var low = 0
+    var high = 0
+    var size = 0
+    var count = 0
+    var report = 0
+    var bit = 0
+    let bits: {int: int} = {}
+    var uses: [int] = []
+    var first = 0
+    var last = 0
+    let saved: [(int, int, int, int, int)] = []
+    while at < b.length()
+        let k = b[at]
+        let n = [0, 1, 2, 4][k & 3]
+        if at + n >= b.length() and n > 0
+            break
+        let v = if n == 0 then 0 else b.number(at + 1, n)
+        let signed = if n > 0 and v >= 1 << (n * 8 - 1) then v - (1 << (n * 8)) else v
+        match k & 0xFC
+            0x04 -> page = v
+            0x14 -> low = signed
+            0x24 -> high = if signed < low then v else signed
+            0x74 -> size = v
+            0x94 -> count = v
+            0x84 ->
+                report = v
+                g.reports = true
+                bit = bits.get(report) or 8
+            0xA4 -> saved.add((page, low, high, size, count))
+            0xB4 ->
+                if not saved.is_empty()
+                    let s = saved.pop()
+                    page = s.0
+                    low = s.1
+                    high = s.2
+                    size = s.3
+                    count = s.4
+            0x08 -> uses.add(v & 0xffff)
+            0x18 -> first = v & 0xffff
+            0x28 -> last = v & 0xffff
+            0x80 ->
+                if v & 1 == 0 # not only filling
+                    if v & 2 == 0
+                        g.parts.add(Part(page, first, last, bit, size, count, low, high, false, true, report))
+                    else
+                        for i in 0..<count
+                            let u = if not uses.is_empty() then uses[min(i, uses.length() - 1)] else first + i
+                            g.parts.add(Part(page, u, u, bit + i * size, size, 1, low, high, v & 4 != 0, false, report))
+                bit += size * count
+                bits[report] = bit
+                uses = []
+                first = 0
+                last = 0
+            0x90, 0xB0, 0xA0, 0xC0 ->
+                uses = []
+                first = 0
+                last = 0
+            else -> pass
+        at += 1 + n
+func _bits(b: bytes, at: int, size: int, signed: bool) -> int
+    var v = 0
+    for i in 0..<size
+        let k = at + i
+        if k // 8 < b.length() and b[k // 8] >> (k & 7) & 1 == 1
+            v = v | 1 << i
+    return if signed and size > 0 and v >> (size - 1) & 1 == 1 then v - (1 << size) else v
+let _keys = ["", "", "", "", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "enter", "esc", "backspace", "tab", "space", "-", "=", "[", "]", "\\", "\\", ";", "'", "`", ",", ".", "/", "caps", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "print", "scroll", "pause", "insert", "home", "page up", "delete", "end", "page down", "right", "left", "down", "up", "num", "pad /", "pad *", "pad -", "pad +", "enter", "pad 1", "pad 2", "pad 3", "pad 4", "pad 5", "pad 6", "pad 7", "pad 8", "pad 9", "pad 0", "pad .", "\\", "menu"]
+let _shifts = ["ctrl", "shift", "alt", "super", "ctrl", "shift", "alt", "super"]
+func _report(g: Gadget, code: int, rest: int)
+    if g.gone or code not in [1, 13]
+        return # it was removed, or it needs a rest
+    let n = g.size - rest
+    let b = zero_bytes(max(n, 0))
+    let place = g.buffer + g.seen % 16 * 64
+    g.seen += 1
+    if n > 0
+        hardware.load(place, b, 0, n)
+        if g.kind == "keyboard" and n >= 8
+            let old = if g.old.length() == 8 then g.old else zero_bytes(8)
+            for i in 0..7
+                if (b[0] ^ old[0]) >> i & 1 == 1
+                    input.state.key(_shifts[i], b[0] >> i & 1 == 1)
+            for i in 2..7
+                if old[i] > 3 and not _has(b, old[i])
+                    input.state.key(_keys.get(old[i]) or "", false)
+            for i in 2..7
+                if b[i] > 3 and not _has(old, b[i]) and (_keys.get(b[i]) or "") != ""
+                    input.state.key(_keys[b[i]], true)
+            g.old = b.slice(0, 8)
+        else if g.kind == "pointer"
+            let id = if g.reports then b[0] else 0
+            var dx = 0
+            var dy = 0
+            var x = -1.0
+            var y = -1.0
+            var buttons = 0
+            var any = false
+            for p in g.parts
+                if p.report != id
+                    continue
+                let v = _bits(b, p.at, p.size, p.low < 0)
+                if p.page == 9 and p.usage in 1..3
+                    any = true
+                    buttons = buttons | v << (p.usage - 1)
+                else if p.page == 1
+                    match p.usage
+                        0x30 ->
+                            if p.moves
+                                dx = v
+                            else
+                                x = (v - p.low) / max(1, p.high - p.low)
+                        0x31 ->
+                            if p.moves
+                                dy = v
+                            else
+                                y = (v - p.low) / max(1, p.high - p.low)
+                        0x38 -> input.state.wheel(v)
+                        else -> pass
+            if dx != 0 or dy != 0
+                input.state.move(dx, dy)
+            if x >= 0 and y >= 0
+                input.state.place(round(x * (input.state.width - 1)), round(y * (input.state.height - 1)))
+            if any
+                input.state.press(buttons)
+    g.listen()
+func _has(b: bytes, k: int) -> bool
+    for i in 2..7
+        if b[i] == k
+            return true
+    return false
+
+# ------------------------------------------------ disks
+type Disk
+    gadget: Gadget
+    into: int # end points
+    out: int
+    memory: int
+    count = 0
+    piece = 512
+    label = ""
+    _tag = 1
+    func name() -> text = my.label
+    func sectors() -> int = my.count * my.piece // 512
+    ## Sends a command: 31 bytes, then the data, then 13 bytes of answer.
+    func _command(c: bytes, size: int, writes: bool) -> bool
+        if my.gadget.gone
+            return false
+        my._tag += 1
+        let b = zero_bytes(31)
+        b.set_number(0, 0x43425355, 4)
+        b.set_number(4, my._tag, 4)
+        b.set_number(8, size, 4)
+        b[12] = if writes then 0 else 0x80
+        b[14] = c.length()
+        b.copy_from(15, c, 0, c.length())
+        let desk = my.memory + 65536
+        hardware.store(desk, b, 0, 31)
+        if my.gadget.move(my.out, desk, 31) != 31
+            return false
+        if size > 0
+            if my.gadget.move(if writes then my.out else my.into, my.memory, size) == -1
+                return false
+        if my.gadget.move(my.into, desk + 512, 13) != 13 and my.gadget.move(my.into, desk + 512, 13) != 13
+            return false
+        return hardware.read(desk + 512) == 0x53425355 and hardware.read(desk + 524, 1) == 0
+    func start() -> bool
+        if not me._command(bytes([0x12, 0, 0, 0, 36, 0]), 36, false)
+            return false
+        let who = zero_bytes(36)
+        hardware.load(my.memory, who, 0, 36)
+        my.label = (who.text_at(8, 8) + " " + who.text_at(16, 16)).words().join(" ")
+        var ready = false
+        repeat 20
+            if me._command(bytes([0, 0, 0, 0, 0, 0]), 0, false)
+                ready = true
+                break
+            me._command(bytes([3, 0, 0, 0, 18, 0]), 18, false)
+            hardware.pause(100000)
+        if not ready or not me._command(bytes([0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 8, false)
+            return false
+        let size = zero_bytes(8)
+        hardware.load(my.memory, size, 0, 8)
+        my.count = size.big(0, 4) + 1
+        my.piece = size.big(4, 4)
+        return my.piece == 512
+    func _transfer(at: int, n: int, writes: bool)
+        let c = zero_bytes(10)
+        c[0] = if writes then 0x2A else 0x28
+        c.set_big(2, at, 4)
+        c.set_big(7, n, 2)
+        repeat 3
+            if me._command(c, n * 512, writes)
+                return
+        fail error("the disk {my.label} does not answer", kind: "disk")
+    func read(at: int, count: int) -> bytes
+        let out = zero_bytes(count * 512)
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            me._transfer(at + done, n, false)
+            hardware.load(my.memory, out, done * 512, n * 512)
+            done += n
+        return out
+    func write(at: int, data: bytes)
+        let count = data.length() // 512
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            hardware.store(my.memory, data, done * 512, n * 512)
+            me._transfer(at + done, n, true)
+            done += n
+    func flush()
+        me._command(bytes([0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0, false)
+
+## Finds all controllers and waits until the devices that are plugged in are known.
+func start()
+    for d in pci.find(12, 3, 0x30)
+        d.enable()
+        let h = Host(d.memory(0, 0x10000), commands: _ring(), events: hardware.allocate(_page), table: hardware.allocate(_page), shared: hardware.allocate(_page))
+        if h.start()
+            say "usb: controller {d.name()} with {h.ports} ports"
+            hosts.add(h)
+        else
+            say "usb: controller {d.name()} does not start"
+    if hosts.is_empty()
+        return
+    let end = hardware.ticks() + 1500
+    while hardware.ticks() < end and hosts.any(h -> not h.waiting.is_empty())
+        tick()
+let _next = [0]
+func tick()
+    for h in hosts
+        h.tick()
+    # hubs do not call: look at them from time to time
+    if hardware.ticks() > _next[0]
+        _next[0] = hardware.ticks() + 1500
+        for h in hosts
+            for g in h.gadgets.values()
+                if g.kind == "hub" and g.hub_ports > 0 and not h.busy
+                    h.busy = true
+                    _look_at_hub(g)
+                    h.busy = false

@@ -1,0 +1,463 @@
+## Is this really the site it claims to be? Certificates and their signatures (X.509, RSA, ECDSA)
+use binary
+use crypto
+use encoding
+
+# ------------------------------------------------ large numbers modulo another (Montgomery form, parts of 28 bits)
+let _bits = 28
+let _mask = 0xfffffff
+func _limbs(b: bytes, count: int) -> [int]
+    let out = list_of(count, 0)
+    var k = 0
+    var have = 0
+    var word = 0
+    var i = b.length() - 1
+    while i >= 0
+        word = word | b[i] << have
+        have += 8
+        if have >= _bits
+            if k < count
+                out[k] = word & _mask
+            k += 1
+            word = word >> _bits
+            have -= _bits
+        i -= 1
+    if k < count
+        out[k] = word
+    return out
+func _bytes(n: [int], size: int) -> bytes
+    let out = zero_bytes(size)
+    for i in 0..<size
+        let bit = i * 8
+        let k = bit // _bits
+        let s = bit % _bits
+        var v = if k < n.length() then n[k] >> s else 0
+        if s > _bits - 8 and k + 1 < n.length()
+            v = v | n[k + 1] << (_bits - s)
+        out[size - 1 - i] = v & 255
+    return out
+func _less(a: [int], b: [int]) -> bool
+    var i = a.length() - 1
+    while i >= 0
+        if a[i] != b[i]
+            return a[i] < b[i]
+        i -= 1
+    return false
+type Field
+    n: [int]
+    inverse = 0
+    one: [int] = [] # 1 and the square of the base in Montgomery form
+    square: [int] = []
+    func init()
+        var x = 1
+        repeat 5
+            x = x * (2 - my.n[0] * x) & _mask
+        my.inverse = -x & _mask
+        # doubling 1 gives the powers that are needed
+        var v = list_of(my.n.length(), 0)
+        v[0] = 1
+        repeat my.n.length() * _bits
+            v = me.add(v, v)
+        my.one = v
+        repeat my.n.length() * _bits
+            v = me.add(v, v)
+        my.square = v
+    func add(a: [int], b: [int]) -> [int]
+        let k = my.n.length()
+        let o = list_of(k, 0)
+        var c = 0
+        for i in 0..<k
+            c += a[i] + b[i]
+            o[i] = c & _mask
+            c = c >> _bits
+        return if c > 0 or not _less(o, my.n) then me._minus(o, my.n) else o
+    func _minus(a: [int], b: [int]) -> [int]
+        let k = my.n.length()
+        let o = list_of(k, 0)
+        var c = 0
+        for i in 0..<k
+            c += a[i] - b[i]
+            o[i] = c & _mask
+            c = c >> _bits
+        return o
+    func sub(a: [int], b: [int]) -> [int] = if _less(a, b) then me._minus(me._raw_add(a, my.n), b) else me._minus(a, b)
+    func _raw_add(a: [int], b: [int]) -> [int]
+        let o = list_of(a.length(), 0)
+        var c = 0
+        for i in 0..<a.length()
+            c += a[i] + b[i]
+            o[i] = if i == a.length() - 1 then c else c & _mask
+            c = c >> _bits
+        return o
+    func mul(a: [int], b: [int]) -> [int]
+        let k = my.n.length()
+        let t = list_of(k + 2, 0)
+        for i in 0..<k
+            let x = a[i]
+            var c = 0
+            for j in 0..<k
+                c += t[j] + x * b[j]
+                t[j] = c & _mask
+                c = c >> _bits
+            c += t[k]
+            t[k] = c & _mask
+            t[k + 1] = c >> _bits
+            let m = t[0] * my.inverse & _mask
+            c = t[0] + m * my.n[0] >> _bits
+            for j in 1..<k
+                c += t[j] + m * my.n[j]
+                t[j - 1] = c & _mask
+                c = c >> _bits
+            c += t[k]
+            t[k - 1] = c & _mask
+            t[k] = t[k + 1] + (c >> _bits)
+        let o = t.take(k)
+        return if t[k] > 0 or not _less(o, my.n) then me._minus(o, my.n) else o
+    func enter(a: [int]) -> [int] = me.mul(a, my.square)
+    func leave(a: [int]) -> [int]
+        let one = list_of(my.n.length(), 0)
+        one[0] = 1
+        return me.mul(a, one)
+    func power(a: [int], e: bytes) -> [int]
+        var r = my.one
+        for b in e
+            for i in 0..7
+                r = me.mul(r, r)
+                if b >> (7 - i) & 1 == 1
+                    r = me.mul(r, a)
+        return r
+    func invert(a: [int]) -> [int] # a ** (n - 2); n is a prime number
+        let two = list_of(my.n.length(), 0)
+        two[0] = 2
+        return me.power(a, _bytes(me._minus(my.n, two), (my.n.length() * _bits + 7) // 8))
+    func is_zero(a: [int]) -> bool = a.all(x -> x == 0)
+
+func _field(n: bytes) -> Field
+    var i = 0
+    while i < n.length() - 1 and n[i] == 0
+        i += 1
+    let b = n.slice(i)
+    return Field(_limbs(b, (b.length() * 8 + _bits - 1) // _bits + 1))
+
+## The number inside of an RSA signature, as bytes.
+func _rsa(key: Key, signature: bytes) -> bytes
+    let f = _field(key.a)
+    let size = key.a.length() - (if key.a[0] == 0 then 1 else 0)
+    let s = f.enter(_limbs(signature, f.n.length()))
+    return _bytes(f.leave(f.power(s, key.b)), size)
+let _prefix = {256: "3031300d060960864801650304020105000420", 384: "3041300d060960864801650304020205000430", 512: "3051300d060960864801650304020305000440"}
+func _rsa_ok(key: Key, hash: bytes, bits: int, signature: bytes) -> bool
+    let m = _rsa(key, signature)
+    let end = _prefix[bits] + hash.to_hex()
+    let fill = m.length() - end.length() // 2 - 3
+    return fill >= 8 and m.to_hex() == "0001" + "ff".repeat(fill) + "00" + end
+## The newer way to pack a hash into RSA (PSS).
+func _pss_ok(key: Key, hash: bytes, bits: int, signature: bytes) -> bool
+    let m = _rsa(key, signature)
+    let h = bits // 8
+    let n = m.length()
+    if n < h * 2 + 2 or m[n - 1] != 0xBC
+        return false
+    let masked = m.slice(0, n - h - 1)
+    let seed = m.slice(n - h - 1, n - 1)
+    let stream = zero_bytes(0)
+    var i = 0
+    while stream.length() < masked.length()
+        stream.extend_with(crypto.hash_bytes(seed.plus(bytes([0, 0, 0, i])), bits))
+        i += 1
+    for k in 0..<masked.length()
+        masked[k] = masked[k] ^ stream[k]
+    masked[0] = masked[0] & 0x7f
+    let salt_at = masked.length() - h
+    for k in 0..<salt_at
+        if masked[k] != (if k == salt_at - 1 then 1 else 0)
+            return false
+    return crypto.hash_bytes(zero_bytes(8).plus(hash).plus(masked.slice(salt_at)), bits) == seed
+
+# ------------------------------------------------ elliptic curves
+type Curve(p: Field, order: Field, b: [int], x: [int], y: [int], size: int)
+func _hex(t: text) -> bytes
+    let b = zero_bytes(t.length() // 2)
+    for i in 0..<b.length()
+        b[i] = int("0x" + t.slice(i * 2, i * 2 + 2))
+    return b
+func _curve(p: text, n: text, b: text, x: text, y: text) -> Curve
+    let f = _field(_hex(p))
+    let k = f.n.length()
+    return Curve(f, _field(_hex(n)), f.enter(_limbs(_hex(b), k)), f.enter(_limbs(_hex(x), k)), f.enter(_limbs(_hex(y), k)), p.length() // 2)
+let _curves: {int: Curve} = {}
+func curve(bits: int) -> Curve
+    if bits not in _curves
+        _curves[bits] = if bits == 256 then _curve("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5") else _curve("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    return _curves[bits]
+## A point as x / z^2, y / z^3; z = 0 is the point at infinity.
+type Point(x: [int], y: [int], z: [int])
+func _double(f: Field, a: Point) -> Point
+    if f.is_zero(a.z) or f.is_zero(a.y)
+        return Point(f.one, f.one, list_of(f.n.length(), 0))
+    let zz = f.mul(a.z, a.z)
+    let m0 = f.mul(f.sub(a.x, zz), f.add(a.x, zz))
+    let m = f.add(f.add(m0, m0), m0)
+    let yy = f.mul(a.y, a.y)
+    let s0 = f.mul(a.x, yy)
+    let s1 = f.add(s0, s0)
+    let s = f.add(s1, s1)
+    let x = f.sub(f.mul(m, m), f.add(s, s))
+    let y4 = f.mul(yy, yy)
+    let e2 = f.add(y4, y4)
+    let e4 = f.add(e2, e2)
+    let y = f.sub(f.mul(m, f.sub(s, x)), f.add(e4, e4))
+    let z0 = f.mul(a.y, a.z)
+    return Point(x, y, f.add(z0, z0))
+func _join(f: Field, a: Point, b: Point) -> Point
+    if f.is_zero(a.z)
+        return b
+    if f.is_zero(b.z)
+        return a
+    let z1 = f.mul(a.z, a.z)
+    let z2 = f.mul(b.z, b.z)
+    let u1 = f.mul(a.x, z2)
+    let u2 = f.mul(b.x, z1)
+    let s1 = f.mul(a.y, f.mul(z2, b.z))
+    let s2 = f.mul(b.y, f.mul(z1, a.z))
+    if u1 == u2
+        return if s1 == s2 then _double(f, a) else Point(f.one, f.one, list_of(f.n.length(), 0))
+    let h = f.sub(u2, u1)
+    let r = f.sub(s2, s1)
+    let hh = f.mul(h, h)
+    let hhh = f.mul(hh, h)
+    let v = f.mul(u1, hh)
+    let x = f.sub(f.sub(f.mul(r, r), hhh), f.add(v, v))
+    let y = f.sub(f.mul(r, f.sub(v, x)), f.mul(s1, hhh))
+    return Point(x, y, f.mul(f.mul(a.z, b.z), h))
+func _ecdsa_ok(key: Key, hash: bytes, signature: bytes) -> bool
+    let c = curve(key.kind)
+    let f = c.p
+    let q = c.order
+    if key.a.length() != c.size * 2 + 1 or key.a[0] != 4
+        return false
+    let px = f.enter(_limbs(key.a.slice(1, c.size + 1), f.n.length()))
+    let py = f.enter(_limbs(key.a.slice(c.size + 1), f.n.length()))
+    # is the key a point of the curve? y^2 = x^3 - 3x + b
+    let three = f.add(f.add(px, px), px)
+    if f.mul(py, py) != f.add(f.sub(f.mul(f.mul(px, px), px), three), c.b)
+        return false
+    let parts = Der(signature).inside()
+    let r = _limbs(parts.next().value(), q.n.length())
+    let s = _limbs(parts.next().value(), q.n.length())
+    if q.is_zero(r) or q.is_zero(s) or not _less(r, q.n) or not _less(s, q.n)
+        return false
+    let e = _limbs(hash.slice(0, min(hash.length(), c.size)), q.n.length())
+    let w = q.invert(q.enter(s))
+    let u1 = _bytes(q.leave(q.mul(q.enter(if _less(e, q.n) then e else q.sub(e, q.n)), w)), c.size)
+    let u2 = _bytes(q.leave(q.mul(q.enter(r), w)), c.size)
+    let g = Point(c.x, c.y, f.one)
+    let k = Point(px, py, f.one)
+    let both = _join(f, g, k)
+    var t = Point(f.one, f.one, list_of(f.n.length(), 0))
+    for i in 0..<c.size
+        for b in 0..7
+            t = _double(f, t)
+            let x = u1[i] >> (7 - b) & 1
+            let y = u2[i] >> (7 - b) & 1
+            if x + y > 0
+                t = _join(f, t, if x + y == 2 then both else if x == 1 then g else k)
+    if f.is_zero(t.z)
+        return false
+    let zi = f.invert(t.z)
+    let x = _bytes(f.leave(f.mul(t.x, f.mul(zi, zi))), c.size)
+    let v = _limbs(x, q.n.length())
+    return (if _less(v, q.n) then v else q.sub(v, q.n)) == r
+
+# ------------------------------------------------ the format of certificates (DER)
+type Der
+    data: bytes
+    at: int = 0
+    tag = 0
+    start = 0 # of the content
+    size = 0
+    func init()
+        if my.at + 2 > my.data.length()
+            return
+        my.tag = my.data[my.at]
+        let n = my.data[my.at + 1]
+        my.start = my.at + 2
+        my.size = n
+        if n >= 128
+            my.size = my.data.big(my.at + 2, n & 127)
+            my.start += n & 127
+        if my.start + my.size > my.data.length()
+            fail error("the certificate is damaged", kind: "trust")
+    func value() -> bytes = my.data.slice(my.start, my.start + my.size)
+    func whole() -> bytes = my.data.slice(my.at, my.start + my.size)
+    func inside() -> Parts = Parts(my.data, my.start, my.start + my.size)
+type Parts
+    data: bytes
+    at: int
+    end: int
+    func more() -> bool = my.at < my.end
+    func next() -> Der
+        if my.at >= my.end
+            fail error("the certificate is damaged", kind: "trust")
+        let d = Der(my.data, my.at)
+        my.at = d.start + d.size
+        return d
+
+## kind: 0 RSA (a = modulus, b = exponent), 256 or 384 a curve (a = point)
+type Key(kind: int, a: bytes, b: bytes)
+type Certificate
+    signed: bytes # the part that the signature covers
+    method: text # how it is signed
+    signature: bytes
+    issuer: bytes
+    subject: bytes
+    from: int # yyyymmddhhmm
+    until_: int
+    key: Key?
+    names: [text]
+    may_sign: bool
+func _time(d: Der) -> int
+    let t = text(d.value())
+    let long = d.tag == 0x18
+    let y = int(t.take(if long then 4 else 2))
+    let rest = int(t.drop(if long then 4 else 2).take(8))
+    return (if long then y else if y < 50 then 2000 + y else 1900 + y) * 100000000 + rest
+func read_key(d: Der) -> Key?
+    let p = d.inside()
+    let kind = p.next().inside()
+    let id = kind.next().value().to_hex()
+    let raw = p.next().value().slice(1)
+    if id == "2a864886f70d010101"
+        let n = Der(raw).inside()
+        return Key(0, n.next().value(), n.next().value())
+    if id == "2a8648ce3d0201"
+        let c = kind.next().value().to_hex()
+        if c == "2a8648ce3d030107"
+            return Key(256, raw, zero_bytes(0))
+        if c == "2b81040022"
+            return Key(384, raw, zero_bytes(0))
+    return none
+func read(b: bytes) -> Certificate
+    let all = Der(b).inside()
+    let body = all.next()
+    let method = all.next().inside().next().value().to_hex()
+    let signature = all.next().value().slice(1)
+    let p = body.inside()
+    var d = p.next()
+    if d.tag == 0xA0
+        d = p.next()
+    p.next()
+    let issuer = p.next().whole()
+    let times = p.next().inside()
+    let from = _time(times.next())
+    let until_ = _time(times.next())
+    let subject = p.next().whole()
+    let key = read_key(p.next())
+    let names: [text] = []
+    var may = false
+    while p.more()
+        let x = p.next()
+        if x.tag == 0xA3
+            let list = x.inside().next().inside()
+            while list.more()
+                let e = list.next().inside()
+                let id = e.next().value().to_hex()
+                var v = e.next()
+                if v.tag == 1
+                    v = e.next()
+                if id == "551d11"
+                    let n = Der(v.value()).inside()
+                    while n.more()
+                        let k = n.next()
+                        if k.tag == 0x82
+                            names.add(text(k.value()).lower())
+                else if id == "551d13"
+                    let n = Der(v.value()).inside()
+                    may = n.more() and n.next().value() == bytes([255])
+    return Certificate(body.whole(), method, signature, issuer, subject, from, until_, key, names, may)
+let _methods = {"2a864886f70d01010b": (0, 256), "2a864886f70d01010c": (0, 384), "2a864886f70d01010d": (0, 512), "2a8648ce3d040302": (1, 256), "2a8648ce3d040303": (1, 384), "2a8648ce3d040304": (1, 512)}
+## Was this certificate signed with this key?
+func signed_by(c: Certificate, key: Key) -> bool
+    if c.method not in _methods
+        return false
+    let (kind, bits) = _methods[c.method]
+    let hash = crypto.hash_bytes(c.signed, bits)
+    if kind == 0
+        return key.kind == 0 and _rsa_ok(key, hash, bits, c.signature)
+    return key.kind != 0 and _ecdsa_ok(key, hash, c.signature)
+## Checks a signature of the TLS handshake.
+func check(key: Key, method: int, data: bytes, signature: bytes) -> bool
+    return match method
+        0x0403 -> key.kind == 256 and _ecdsa_ok(key, crypto.hash_bytes(data, 256), signature)
+        0x0503 -> key.kind == 384 and _ecdsa_ok(key, crypto.hash_bytes(data, 384), signature)
+        0x0804 -> key.kind == 0 and _pss_ok(key, crypto.hash_bytes(data, 256), 256, signature)
+        0x0805 -> key.kind == 0 and _pss_ok(key, crypto.hash_bytes(data, 384), 384, signature)
+        0x0806 -> key.kind == 0 and _pss_ok(key, crypto.hash_bytes(data, 512), 512, signature)
+        else -> false
+func name_fits(pattern: text, host: text) -> bool
+    if pattern == host
+        return true
+    return pattern.starts_with("*.") and "." in host and host.after(".") == pattern.drop(2)
+
+## The authorities that are trusted: subject -> certificates.
+let roots: {text: [Certificate]} = {}
+## Reads certificates that lie one after the other in a file.
+func add_roots(b: bytes) -> int
+    var at = 0
+    var n = 0
+    while at + 4 < b.length()
+        let d = Der(b, at)
+        at = d.start + d.size
+        try
+            let c = read(d.whole())
+            let k = c.subject.to_hex()
+            if k not in roots
+                roots[k] = []
+            roots[k].add(c)
+            n += 1
+        catch e
+            pass
+    return n
+## The same for the text form (PEM), as in .crt and .pem files.
+func add_text(t: text) -> int
+    var n = 0
+    for part in t.split("-----BEGIN CERTIFICATE-----").drop(1)
+        n += add_roots(encoding.from_base64(part.before("-----END").replace("\n", "").replace("\r", "")))
+    return n
+## Follows the chain from the site to a trusted authority. Returns "" when all is well.
+func verify(chain: [bytes], host: text, today: int) -> text
+    if chain.is_empty()
+        return "the site showed no certificate"
+    # the same certificates for the same site on the same day need no second look
+    let all = zero_bytes(0)
+    for c in chain
+        all.extend_with(crypto.sha256_bytes(c))
+    let key = "{host} {today // 10000} {roots.length()} {crypto.sha256_bytes(all).to_hex()}"
+    if key not in _checked
+        if _checked.length() > 300
+            _checked.clear()
+        _checked[key] = _verify(chain, host, today)
+    return _checked[key]
+let _checked: {text: text} = {}
+func _verify(chain: [bytes], host: text, today: int) -> text
+    let list = chain.map(c -> read(c))
+    if not list[0].names.any(n -> name_fits(n, host.lower()))
+        return "the certificate belongs to {if list[0].names.is_empty() then "another site" else list[0].names[0]}, not to {host}"
+    var c = list[0]
+    for step in 0..6
+        if today < c.from
+            return "the certificate is not valid yet (is the clock right?)"
+        if today > c.until_
+            return "the certificate has expired"
+        for r in roots.get(c.issuer.to_hex()) or []
+            if r.key != none and signed_by(c, r.key!)
+                return ""
+        var next: Certificate? = none
+        for k in list
+            if k.subject == c.issuer and k.may_sign and k.key != none and k.signature != c.signature and signed_by(c, k.key!)
+                next = k
+                break
+        if next == none
+            return "nobody that this computer knows has confirmed the certificate"
+        c = next!
+    return "the chain of certificates is too long"

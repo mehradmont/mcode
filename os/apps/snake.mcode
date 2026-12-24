@@ -1,0 +1,102 @@
+## Snake
+use hardware
+use canvas
+use random
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+
+let _w = 24
+let _h = 16
+type Snake
+    body: [(int, int)] = [(6, 8), (5, 8), (4, 8)]
+    dx = 1
+    dy = 0
+    turns: [(int, int)] = []
+    food: (int, int) = (16, 8)
+    points = 0
+    best = 0
+    alive = false
+    begun = false
+    next = 0
+    window: shell.Window? = none
+    func title() -> text = "Snake"
+    func tile() -> text = "snake"
+    func closing() -> bool = true
+    func start()
+        my.body = [(6, 8), (5, 8), (4, 8)]
+        my.dx = 1
+        my.dy = 0
+        my.turns.clear()
+        my.points = 0
+        my.alive = true
+        my.begun = true
+        me._feed()
+    func _feed()
+        while true
+            my.food = (random.int(0, _w - 1), random.int(0, _h - 1))
+            if my.food not in my.body
+                return
+    func tick() -> bool
+        let now = hardware.ticks()
+        if not my.alive or now < my.next or my.window == none or not my.window!.ui.active
+            return false
+        my.next = now + max(55, 130 - my.points * 2)
+        if not my.turns.is_empty()
+            let (a, b) = my.turns.remove_at(0)
+            if a != -my.dx or b != -my.dy
+                my.dx = a
+                my.dy = b
+        let (x, y) = my.body[0]
+        let head = (x + my.dx, y + my.dy)
+        if head.0 < 0 or head.1 < 0 or head.0 >= _w or head.1 >= _h or head in my.body.take(my.body.length() - 1)
+            my.alive = false
+            return true
+        my.body.insert(0, head)
+        if head == my.food
+            my.points += 1
+            my.best = max(my.best, my.points)
+            me._feed()
+        else
+            my.body.pop()
+        return true
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if u.key != none
+            let k = u.key!.name
+            let turn = {"up": (0, -1), "w": (0, -1), "down": (0, 1), "s": (0, 1), "left": (-1, 0), "a": (-1, 0), "right": (1, 0), "d": (1, 0)}.get(k)
+            if turn != none and my.turns.length() < 3
+                my.turns.add(turn!)
+            if k in ["enter", "space"] and not my.alive
+                me.start()
+        let s = min((u.width - 24) // _w, (u.height - 60) // _h)
+        let ox = (u.width - s * _w) // 2
+        let oy = 48
+        u.text("Points {my.points}", ox, 15, 15.0, t.text, theme.bold)
+        u.text("Best {my.best}", ox, 15, 14.0, t.soft, none, "right", s * _w)
+        u.c.round(ox - 4, oy - 4, s * _w + 8, s * _h + 8, 10.0, t.panel)
+        for y in 0..<_h
+            for x in 0..<_w
+                if (x + y) % 2 == 0
+                    u.c.fill(ox + x * s, oy + y * s, s, s, canvas.alpha(t.hover, 60))
+        let (fx, fy) = my.food
+        if my.begun
+            u.c.circle(ox + fx * s + s // 2, oy + fy * s + s // 2, s // 2 - 3, t.danger)
+            u.c.circle(ox + fx * s + s // 2 - 3, oy + fy * s + s // 2 - 3, 2, 0xa0ffffff)
+        let n = my.body.length()
+        for i in 0..<n
+            let (x, y) = my.body[n - 1 - i]
+            let head = i == n - 1
+            u.c.round(ox + x * s + 1, oy + y * s + 1, s - 2, s - 2, s * 0.32, if head then t.accent else canvas.mix(t.accent, t.panel, 0.42 * (n - 1 - i) / n))
+            if head
+                u.c.circle(ox + x * s + s // 2 + my.dx * 4 - my.dy * 4, oy + y * s + s // 2 + my.dy * 4 - my.dx * 4, 2, t.window)
+                u.c.circle(ox + x * s + s // 2 + my.dx * 4 + my.dy * 4, oy + y * s + s // 2 + my.dy * 4 + my.dx * 4, 2, t.window)
+        if not my.alive
+            u.c.round(ox + s * _w // 2 - 150, oy + s * _h // 2 - 52, 300, 104, 12.0, canvas.alpha(t.window, 235))
+            u.text(if my.begun then "The snake has bumped" else "Snake", ox + s * _w // 2 - 150, oy + s * _h // 2 - 36, 17.0, t.text, theme.bold, "center", 300)
+            u.text("Arrow keys to move", ox + s * _w // 2 - 150, oy + s * _h // 2 - 12, 13.0, t.soft, none, "center", 300)
+            if u.button(if my.begun then "Play again" else "Play", ox + s * _w // 2 - 60, oy + s * _h // 2 + 10, 120, 32, "main")
+                me.start()
+func open()
+    let g = Snake()
+    g.window = shell.open(g, 560, 420)

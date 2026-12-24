@@ -1,0 +1,165 @@
+# Starts Mcode OS in the virtual computer QEMU and does what the arguments say, for tests:
+#   vm disk.img [name=value ...] wait 3 shot a.png type "hello" key ret click 200 300 expect "text of the log"
+use json
+use socket
+use process
+use files
+use time
+use system
+
+let a = args()
+if a.length() < 1
+    say "vm disk.img [mem=512] [net=on] [usb=on] [disk=ahci|nvme|ide] [seconds=60] steps..."
+    exit(2)
+var options: {text: text} = {"mem": "512", "net": "off", "usb": "off", "disk": "ahci", "port": "{4500 + system.process_id() % 900}", "vars": "", "more": ""}
+var at = 1
+while at < a.length() and "=" in a[at]
+    options[a[at].before("=")] = a[at].after("=")
+    at += 1
+let port = int(options["port"])
+let log = a[0] + ".log"
+var command = "qemu-system-x86_64 -M {if options["disk"] == "ide" then "pc" else "q35"} -m {options["mem"]} -cpu max -display none -vga std -no-reboot -serial file:{process.quote(log)}"
+command += " -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,snapshot=on,file=/usr/share/OVMF/OVMF_VARS_4M.fd"
+command += " -qmp tcp:127.0.0.1:{port},server=on,wait=off"
+let format = if a[0].ends_with(".vdi") then "vdi" else "raw"
+let file = "file={process.quote(a[0])},format={format},if=none,id=d0" + (if options["disk"] == "keep" then "" else ",snapshot=on")
+let device = match options["disk"]
+    "nvme" -> "nvme,serial=m1,drive=d0,bootindex=0"
+    "usb" -> "qemu-xhci,id=x2 -device usb-storage,bus=x2.0,drive=d0,bootindex=0"
+    else -> "ide-hd,drive=d0,bootindex=0"
+command += " -drive {file} -device {device}"
+command += if options["net"] == "on" then " -device e1000,netdev=n0 -netdev user,id=n0" else " -nic none"
+if options["usb"] == "on"
+    command += " -device qemu-xhci,id=x1 -device usb-kbd,bus=x1.0 -device usb-tablet,bus=x1.0"
+command += " " + options["more"]
+files.write(log, "")
+let id = process.start(command)
+var s: socket.Connection? = none
+repeat 50
+    try
+        s = socket.connect("127.0.0.1", port)
+        break
+    catch e
+        time.sleep(0.1)
+if s == none
+    say "QEMU did not start"
+    exit(1)
+let q = s!
+q.receive_line()
+func ask(name: text, arguments: {text: any} = {}) -> any
+    q.send(json.write({"execute": name, "arguments": arguments}) + "\n")
+    while true
+        let l = q.receive_line()
+        if l == none
+            say "QEMU has ended"
+            exit(3)
+        let r: any = json.parse(l!)
+        if r["return"] != none or r["error"] != none
+            if r["error"] != none
+                say "QEMU: {r["error"]["desc"]}"
+            return r["return"]
+ask("qmp_capabilities")
+var width = 1280
+var height = 800
+func mouse(x: int, y: int)
+    ask("input-send-event", {"events": [{"type": "abs", "data": {"axis": "x", "value": x * 32767 // width}}, {"type": "abs", "data": {"axis": "y", "value": y * 32767 // height}}]})
+    time.sleep(0.05)
+var mx = 0
+var my_ = 0
+func move(x: int, y: int)
+    if options["usb"] == "on"
+        mouse(x, y)
+        return
+    # the old mouse only knows steps; first into the corner
+    if mx == 0 and my_ == 0
+        repeat 14
+            step(-120, -120)
+        time.sleep(0.3)
+    while mx != x or my_ != y
+        let dx = clamp(x - mx, -7, 7)
+        let dy = clamp(y - my_, -7, 7)
+        step(dx, dy)
+        mx += dx
+        my_ += dy
+func step(dx: int, dy: int)
+    ask("input-send-event", {"events": [{"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}]})
+    time.sleep(0.003)
+func button(down: bool, which: text = "left")
+    ask("input-send-event", {"events": [{"type": "btn", "data": {"down": down, "button": which}}]})
+    time.sleep(0.06)
+func keys(names: [text])
+    ask("send-key", {"keys": [{"type": "qcode", "data": n} for n in names], "hold-time": 30})
+    time.sleep(0.07)
+let special = {" ": "spc", ".": "dot", ",": "comma", "/": "slash", "-": "minus", "=": "equal", ";": "semicolon", "'": "apostrophe", "\\": "backslash", "[": "bracket_left", "]": "bracket_right", "\n": "ret", "`": "grave_accent"}
+let shifted = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0", "_": "minus", "+": "equal", ":": "semicolon", "\"": "apostrophe", "?": "slash", "<": "comma", ">": "dot", "|": "backslash", "\{": "bracket_left", "\}": "bracket_right", "~": "grave_accent"}
+func write_keys(t: text)
+    for c in t.chars()
+        if c in special
+            keys([special[c]])
+        else if c in shifted
+            keys(["shift", shifted[c]])
+        else if c.is_upper()
+            keys(["shift", c.lower()])
+        else
+            keys([c])
+var bad = 0
+func next() -> text
+    at += 1
+    if at >= a.length()
+        say "a value is missing after {a[at - 1]}"
+        exit(2)
+    return a[at]
+while at < a.length()
+    match a[at]
+        "wait" -> time.sleep(float(next()))
+        "size" ->
+            width = int(next())
+            height = int(next())
+        "shot" ->
+            let f = next()
+            ask("screendump", {"filename": f, "format": "png"})
+            time.sleep(0.1)
+        "key" -> keys(next().split("+"))
+        "type" -> write_keys(next().replace("\\n", "\n"))
+        "move" -> move(int(next()), int(next()))
+        "click" ->
+            move(int(next()), int(next()))
+            button(true)
+            button(false)
+        "right" ->
+            move(int(next()), int(next()))
+            button(true, "right")
+            button(false, "right")
+        "double" ->
+            move(int(next()), int(next()))
+            repeat 2
+                button(true)
+                button(false)
+        "drag" ->
+            move(int(next()), int(next()))
+            button(true)
+            move(int(next()), int(next()))
+            button(false)
+        "until" ->
+            let t = next()
+            var n = 0
+            while t not in files.read(log) and n < 300
+                time.sleep(0.1)
+                n += 1
+            if n == 300
+                say "MISSING after 30 s: {t}"
+                bad += 1
+        "expect" ->
+            let t = next()
+            if t in files.read(log)
+                say "ok: {t}"
+            else
+                say "MISSING: {t}"
+                bad += 1
+        "log" -> say files.read(log)
+        else ->
+            say "unknown step '{a[at]}'"
+            exit(2)
+    at += 1
+ask("quit")
+exit(if bad > 0 then 1 else 0)

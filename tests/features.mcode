@@ -132,6 +132,15 @@ test "control flow"
         else -> "no"
     assert k == "yes"
 
+test "splitting inside a loop"
+    var out = ""
+    for (i, (name, (x, y))) in [("a", (1, 2)), ("b", (3, 4))].indexed()
+        out += "{i}{name}{x + y} "
+    for k, (a, b) in {"m": (5, 6)}
+        out += "{k}{a * b}"
+    assert out == "0a3 1b7 m30"
+    assert [4, 5, 6].find_index(v -> v == 6) == 2 and [4].find_index(v -> v > 9) == none
+
 test "threads share safely"
     let m = parallel.lock()
     var total = 0

@@ -1,0 +1,124 @@
+## NVMe disks: the fast ones in modern computers
+use hardware
+use binary
+use "pci"
+use "drive"
+
+type Disk
+    base: int
+    stride: int
+    memory: int # admin queues, data queues, list of pages, data
+    label: text = ""
+    count: int = 0
+    unit: int = 512 # size of a block
+    _tails: [int] = [0, 0]
+    _heads: [int] = [0, 0]
+    _phase: [int] = [1, 1]
+    _id = 0
+    func name() -> text = my.label
+    func sectors() -> int = my.count * (my.unit // 512)
+    func _ready(value: int) -> bool
+        let end = hardware.ticks() + 5000
+        while hardware.read(my.base + 0x1C) & 1 != value
+            if hardware.ticks() > end
+                return false
+        return true
+    func start() -> bool
+        hardware.write(my.base + 0x14, 0)
+        if not me._ready(0)
+            return false
+        hardware.write(my.base + 0x24, 0x003F003F)
+        hardware.write(my.base + 0x28, my.memory, 8)
+        hardware.write(my.base + 0x30, my.memory + 0x1000, 8)
+        hardware.write(my.base + 0x14, 0x00460001)
+        if not me._ready(1)
+            return false
+        let data = my.memory + 0x5000
+        if not me._send(0, 6, 0, data, 0, [1, 0, 0]) # who are you?
+            return false
+        let b = zero_bytes(4096)
+        hardware.load(data, b, 0, 4096)
+        my.label = b.text_at(24, 40)
+        if not me._send(0, 6, 1, data, 0, [0, 0, 0]) # the first drive in it
+            return false
+        hardware.load(data, b, 0, 4096)
+        my.count = b.u64(0)
+        my.unit = 1 << (b.u32(128 + (b[26] & 15) * 4) >> 16 & 255)
+        if my.unit != 512 and my.unit != 4096
+            return false
+        return me._send(0, 5, 0, my.memory + 0x3000, 0, [0x003F0001, 1, 0]) and me._send(0, 1, 0, my.memory + 0x2000, 0, [0x003F0001, 0x00010001, 0]) and my.count > 0
+    func _send(queue: int, command: int, space: int, data: int, list: int, words: [int]) -> bool
+        let s = my.memory + (if queue == 0 then 0 else 0x2000) + my._tails[queue] * 64
+        my._id = my._id + 1 & 0xffff
+        for i in 0..<16
+            hardware.write(s + i * 4, 0)
+        hardware.write(s, command | my._id << 16)
+        hardware.write(s + 4, space)
+        hardware.write(s + 24, data, 8)
+        hardware.write(s + 32, list, 8)
+        for i in 0..2
+            hardware.write(s + 40 + i * 4, words[i])
+        my._tails[queue] = (my._tails[queue] + 1) % 64
+        hardware.write(my.base + 0x1000 + queue * 2 * my.stride, my._tails[queue])
+        let c = my.memory + (if queue == 0 then 0x1000 else 0x3000) + my._heads[queue] * 16
+        let end = hardware.ticks() + 8000
+        while hardware.read(c + 12) >> 16 & 1 != my._phase[queue]
+            if hardware.ticks() > end
+                return false
+        let status = hardware.read(c + 12) >> 17 & 0x7FFF
+        my._heads[queue] += 1
+        if my._heads[queue] == 64
+            my._heads[queue] = 0
+            my._phase[queue] = 1 - my._phase[queue]
+        hardware.write(my.base + 0x1000 + (queue * 2 + 1) * my.stride, my._heads[queue])
+        return status == 0
+    func _transfer(command: int, at: int, count: int) -> bool
+        let data = my.memory + 0x5000
+        let pages = (count * 512 + 4095) // 4096
+        for i in 1..<pages
+            hardware.write(my.memory + 0x4000 + (i - 1) * 8, data + i * 4096, 8)
+        let second = if pages <= 1 then 0 else if pages == 2 then data + 4096 else my.memory + 0x4000
+        let k = my.unit // 512
+        return me._send(1, command, 1, data, second, [at // k & 0xffffffff, at // k >> 32, count // k - 1])
+    func read(at: int, count: int) -> bytes
+        let k = my.unit // 512
+        if at % k != 0 or count % k != 0 # large blocks: read a little more
+            let a = at // k * k
+            let n = (at + count - a + k - 1) // k * k
+            return me.read(a, n).slice((at - a) * 512, (at - a + count) * 512)
+        let out = zero_bytes(count * 512)
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            if not me._transfer(2, at + done, n)
+                fail error("the disk {my.label} cannot read sector {at + done}", kind: "disk")
+            hardware.load(my.memory + 0x5000, out, done * 512, n * 512)
+            done += n
+        return out
+    func write(at: int, data: bytes)
+        let k = my.unit // 512
+        let count = data.length() // 512
+        if at % k != 0 or count % k != 0
+            let a = at // k * k
+            let b = me.read(a, (at + count - a + k - 1) // k * k)
+            b.copy_from((at - a) * 512, data, 0, data.length())
+            me.write(a, b)
+            return
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            hardware.store(my.memory + 0x5000, data, done * 512, n * 512)
+            if not me._transfer(1, at + done, n)
+                fail error("the disk {my.label} cannot write sector {at + done}", kind: "disk")
+            done += n
+    func flush() = me._send(1, 0, 1, 0, 0, [0, 0, 0])
+
+func find() -> [drive.Drive]
+    let out: [drive.Drive] = []
+    for d in pci.find(1, 8, 2)
+        d.enable()
+        let base = d.memory(0, 0x4000)
+        let x = Disk(base, 4 << (hardware.read(base + 4) & 15), hardware.allocate(0x5000 + 0x10000))
+        if x.start()
+            out.add(x)
+    return out

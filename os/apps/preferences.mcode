@@ -1,0 +1,159 @@
+## Settings: colors, wallpaper, screen, mouse, clock
+use canvas
+use hardware
+use time
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../ui/wallpaper"
+use "../system/settings"
+use "../system/storage"
+use "../net/web"
+
+let _previews: {text: canvas.Canvas} = {}
+type Preferences
+    page = 0
+    started: text = ""
+    window: shell.Window? = none
+    func title() -> text = "Settings"
+    func tile() -> text = "settings"
+    func tick() -> bool = (my.page == 3 or my.page == 4) and hardware.ticks() % 1000 < 17
+    func closing() -> bool = true
+    func _changed()
+        settings.save()
+        shell.use_settings()
+    func _head(u: ui.Ui, x: int, name: text, about: text)
+        u.title(name, x, 22, 21.0)
+        u.text(about, x, 52, 13.0, theme.now.soft)
+    func draw(u: ui.Ui)
+        let t = theme.now
+        let s = settings.now
+        u.c.fill(0, 0, 176, u.height, t.panel)
+        u.c.fill(176, 0, 1, u.height, t.line)
+        for (i, (name, icon)) in _pages.indexed()
+            if u.row("page {i}", 8, 14 + i * 40, 160, 36, my.page == i)
+                my.page = i
+            u.icon(icon, 20, 23 + i * 40, 18, if my.page == i then t.accent else t.soft)
+            u.text(name, 48, 23 + i * 40, 13.5)
+        let x = 204
+        let w = u.width - x - 26
+        match my.page
+            0 ->
+                me._head(u, x, "Look", "Colors of windows and the bar")
+                u.text("Style", x, 96, 13.5, t.soft)
+                let k = u.choice(["Dark", "Light"], if s.dark then 0 else 1, x + 120, 88, 220)
+                if (k == 0) != s.dark
+                    s.dark = k == 0
+                    me._changed()
+                u.text("Accent", x, 146, 13.5, t.soft)
+                for (i, (name, color)) in theme.accents.indexed()
+                    let cx = x + 136 + i * 44
+                    if u.area("accent {i}", cx - 17, 136, 34, 34)
+                        s.accent = color
+                        me._changed()
+                    u.c.circle(cx, 153, 13, color)
+                    if s.accent == color
+                        u.c.outline(cx - 18, 135, 36, 36, 18.0, color, 2.0)
+                u.line(x, 192, w)
+                u.text("Wallpaper", x, 208, 13.5, t.soft)
+                for (i, l) in wallpaper.looks.indexed()
+                    let px = x + i % 3 * 152
+                    let py = 236 + i // 3 * 112
+                    if l.name not in _previews
+                        let small = wallpaper.paint(l.name, 560, 350)
+                        let p = canvas.new(140, 86)
+                        p.draw_scaled(small, 0, 0, 140.0, 86.0)
+                        _previews[l.name] = p
+                    if u.area("wall {l.name}", px, py, 140, 86)
+                        s.wallpaper = l.name
+                        me._changed()
+                    u.c.draw_round(_previews[l.name], px, py, 8.0)
+                    if s.wallpaper == l.name
+                        u.c.outline(px - 3, py - 3, 146, 92, 10.0, t.accent, 2.2)
+                    else if u.over(px, py, 140, 86)
+                        u.c.outline(px - 1, py - 1, 142, 88, 9.0, t.soft)
+                    u.text(l.name, px, py + 89, 12.0, t.soft, none, "center", 140)
+            1 ->
+                me._head(u, x, "Screen", "The size changes when the computer starts again")
+                for (i, r) in _screens.indexed()
+                    let y = 92 + i * 40
+                    if u.row("screen {r}", x - 6, y, min(w, 330), 36, s.screen == r)
+                        s.screen = r
+                        settings.save()
+                    u.icon("monitor", x + 8, y + 9, 18, if s.screen == r then t.accent else t.soft)
+                    u.text(r.replace("x", " x "), x + 40, y + 9, 13.5)
+                    if r == "{hardware.screen_width()}x{hardware.screen_height()}"
+                        u.text("in use", x + 230, y + 10, 12.5, t.soft)
+                let y = 100 + _screens.length() * 40
+                u.paragraph("If the screen cannot show the chosen size, the nearest one is used.", x, y, w, 12.5, t.soft)
+                if s.screen != my.started and u.button("Restart now", x, y + 40, 130, 34, "main", "rotate-ccw")
+                    shell.power("restart")
+            2 ->
+                me._head(u, x, "Mouse", "How far the pointer moves")
+                u.text("Speed", x, 100, 13.5, t.soft)
+                let v = u.slider("speed", (s.mouse_speed - 0.4) / 2.2, x + 90, 96, 260)
+                let new = round_to(v * 2.2 + 0.4, 2)
+                if new != s.mouse_speed
+                    s.mouse_speed = new
+                    settings.save()
+                    shell.set_mouse_speed(new)
+                u.text("{s.mouse_speed:.1}x", x + 372, 98, 13.5)
+            3 ->
+                me._head(u, x, "Clock", "The time shown in the bar")
+                let now = time.now().add(minutes: s.time_offset)
+                u.title(now.format(if s.clock_24 then "HH:mm:ss" else "h:mm:ss tt"), x, 90, 40.0)
+                u.text(now.format("dddd, d MMMM yyyy"), x + 2, 144, 14.0, t.soft)
+                let c = u.check("24 hours", s.clock_24, x, 184)
+                if c != s.clock_24
+                    s.clock_24 = c
+                    settings.save()
+                    shell.damage_all()
+                u.text("Difference from the computer's clock", x, 232, 13.5, t.soft)
+                let h = abs(s.time_offset)
+                u.text("{if s.time_offset < 0 then "−" else "+"}{h // 60}:{h % 60:02}", x + 104, 266, 18.0, t.text, theme.bold, "center", 90)
+                for (i, (label, step)) in [("−1 h", -60), ("−30 m", -30), ("+30 m", 30), ("+1 h", 60)].indexed()
+                    if u.button(label, x + (if i < 2 then i * 52 else 90 + i * 52), 260, 48, 34)
+                        s.time_offset = clamp(s.time_offset + step, -1440, 1440)
+                        settings.save()
+                        shell.damage_all()
+                u.paragraph("Most virtual computers use world time (UTC). For Tehran choose +3:30.", x, 312, w, 12.5, t.soft)
+            4 ->
+                me._head(u, x, "Network", "How this computer reaches the internet")
+                var y = 92
+                for f in shell.state.status
+                    for l in f().split("\n")
+                        u.text(l.before("|"), x, y, 13.5, t.soft)
+                        u.text(l.after("|"), x + 140, y, 13.0, 0, theme.mono)
+                        y += 28
+                y += 12
+                u.text("Proxy", x, y + 8, 13.5, t.soft)
+                let p = u.field("proxy", s.proxy, x + 140, y, 220, "none, or address:port", false, 34)
+                if p != s.proxy
+                    s.proxy = p
+                    web.way.proxy = p
+                    settings.save()
+                u.paragraph("Leave the proxy empty unless your network needs one. Certificates in /System/Authorities are trusted too, after a restart.", x, y + 50, w, 12.5, t.soft)
+            else ->
+                me._head(u, x, "Storage", "Where your files live")
+                let free = storage.free_space()
+                let all = storage.total_space()
+                u.progress(1.0 - free / all, x, 92, w, 12)
+                u.text("{storage.size_text(all - free)} in use, {storage.size_text(free)} free of {storage.size_text(all)}", x, 114, 13.0, t.soft)
+                if storage.state.temporary
+                    u.icon("alert", x, 146, 18, t.second)
+                    u.paragraph("The start disk was not found. Everything is only kept in memory and is lost when the computer is turned off.", x + 28, 144, w - 28, 13.0, t.second)
+                var y = 200
+                u.text("Other disks (only for reading)", x, y, 13.5, t.text, theme.bold)
+                y += 28
+                if storage.state.others.is_empty()
+                    u.text("none", x, y, 13.0, t.faint)
+                for name, v in storage.state.others
+                    u.icon("hard-drive", x, y, 18, t.soft)
+                    u.text("{name}, {storage.size_text(v.size())}", x + 28, y, 13.0)
+                    y += 26
+let _pages = [("Look", "palette"), ("Screen", "monitor"), ("Mouse", "mouse"), ("Clock", "clock"), ("Network", "network"), ("Storage", "hard-drive")]
+let _screens = ["1024x768", "1280x720", "1280x800", "1366x768", "1440x900", "1600x900", "1920x1080", "2560x1440"]
+func open()
+    let p = Preferences()
+    p.started = settings.now.screen
+    p.window = shell.open(p, 720, 490, false)

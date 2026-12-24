@@ -342,6 +342,7 @@ const (
 	OI2F
 	OToText
 	OToAny
+	OEmbed
 	OFromAny
 	OIface
 	OIfaceCall

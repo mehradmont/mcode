@@ -1,0 +1,1452 @@
+## Running programs for Windows: memory, threads, files and everything they wait for
+use hardware
+use binary
+use time
+use crypto
+use "image"
+use "../system/storage"
+use "../system/fat"
+use "../system/console"
+use "../system/settings"
+use "../ui/theme"
+use "../drivers/input"
+
+# ------------------------------------------------ paths: C:\Documents\a.txt is /Documents/a.txt
+let _fonts = {"segoeui.ttf": "inter", "arial.ttf": "inter", "tahoma.ttf": "inter", "verdana.ttf": "inter", "calibri.ttf": "inter", "segoeuib.ttf": "inter-bold", "arialbd.ttf": "inter-bold", "tahomabd.ttf": "inter-bold", "consola.ttf": "mono", "cour.ttf": "mono", "lucon.ttf": "mono", "consolab.ttf": "mono", "seguisb.ttf": "inter-bold"}
+## The fonts of Windows are fonts of Mcode OS here; they are put on the disk when a program looks for them.
+func _font_file(name: text) -> text
+    let n = _fonts.get(name)
+    if n == none
+        return "/System/Fonts/" + name
+    let f = "/System/Fonts/{n!}.ttf"
+    if not storage.exists(f)
+        storage.create_folder("/System/Fonts")
+        storage.write(f, theme.fonts[n!])
+    return f
+func from_windows(p0: text, folder: text) -> text
+    var p = p0.replace("\\", "/")
+    if p.starts_with("//?/") or p.starts_with("//./")
+        p = p.drop(4)
+    if p.length() >= 2 and p[1] == ":"
+        p = p.drop(2)
+        if p == ""
+            return folder
+    let q = storage.join(folder, p)
+    if q.lower().starts_with("/windows/fonts/")
+        return _font_file(q.lower().drop(15))
+    return if q.length() > 1 and q.ends_with("/") then q.take(q.length() - 1) else q
+func to_windows(p: text) -> text = "C:" + p.replace("/", "\\")
+
+# ------------------------------------------------ what programs hold in their hands
+type Shared(file: fat.File, path: text)
+    uses = 0
+let _open_files: {text: Shared} = {}
+type Pipe
+    data: bytes = zero_bytes(0)
+    writers = 0
+    readers = 0
+type Thing
+    kind: text # event, mutex, semaphore, timer, port, map, file, folder, input, output, reader, writer, thread, process, nothing
+    name: text = ""
+    uses = 0 # how many handles point here
+    manual = false
+    on = false
+    owner: Thread? = none
+    count = 0
+    most = 0
+    due = -1
+    period = 0
+    queue: [(int, int, int)] = []
+    value = 0
+    file: Shared? = none
+    path: text = ""
+    at = 0
+    writes = false
+    reads = false
+    pipe: Pipe? = none
+    left: bytes = zero_bytes(0) # input that was not read yet
+    thread: Thread? = none
+    process: Process? = none
+    delete = false
+
+type Region
+    base: int
+    size: int
+    kind: int # 0x20000 own memory, 0x1000000 a program file
+    pages: bytes # protection of every page, 0 = only reserved
+    first: int # protection it began with
+    stack = false
+type Module(name: text, path: text, base: int, image: image.Image)
+
+type Thread
+    id: int
+    process: Process
+    core: hardware.Thread
+    block: int
+    low: int # the lowest address of its stack
+    ended = false
+    code = 259
+    paused = 0
+    waits: (() -> int?)? = none
+    raised = 0 # mistakes since the last time all was well
+    self: Thing? = none
+    ## Goes on when the function gives a result.
+    func wait(f: () -> int?)
+        let r = f()
+        if r != none
+            my.core.set_result(r!)
+        else
+            my.waits = f
+
+let _rights = {1: 0, 2: 1, 4: 3, 8: 3, 0x10: 4, 0x20: 5, 0x40: 7, 0x80: 7}
+func _right(p: int) -> int = _rights.get(p & 0xff) or 3
+let _page = 4096
+
+type Process
+    id: int
+    name: text
+    path: text
+    space: hardware.Space
+    console: console.Console?
+    folder: text
+    threads: [Thread] = []
+    handles: {int: Thing} = {}
+    modules: [Module] = []
+    regions: [Region] = []
+    self: Thing? = none
+    ended = false
+    code = 259
+    started = 0
+    busy = 0 # microseconds of work
+    title: text = ""
+    trouble: text = "" # why it was stopped
+    words: text = "" # what a program without a terminal wrote
+    exe: Module? = none
+    helper = 0 # where the own library lies
+    next_handle = 0x500
+    next_place = 0x200000000
+    next_thread = 0
+    on_end: [func()] = []
+    memory = 0
+    gui: Extra? = none # for windows.mcode
+
+    # ------------------------------------------------ memory
+    func region(at: int) -> Region?
+        # sorted by place: look for it by halves
+        var lo = 0
+        var hi = my.regions.length()
+        while lo < hi
+            let m = (lo + hi) // 2
+            if my.regions[m].base > at
+                hi = m
+            else
+                lo = m + 1
+        if lo > 0
+            let r = my.regions[lo - 1]
+            if at < r.base + r.size
+                return r
+        return none
+    func _add_region(r: Region)
+        let i = my.regions.find_index(k -> k.base > r.base) or my.regions.length()
+        my.regions.insert(i, r)
+    func _free_place(size: int) -> int
+        let at = my.next_place
+        my.next_place = at + (size + 0x1ffff & ~0xffff)
+        return at
+    func reserve(at0: int, size0: int, protect: int, kind: int = 0x20000) -> Region?
+        let size = size0 + 4095 & ~4095
+        if size <= 0 or size > 0x400000000
+            return none
+        var at = at0 & ~0xffff
+        if at == 0
+            at = me._free_place(size)
+        else if at < 0x10000 or at + size > 0x7FFF00000000 or my.regions.any(r -> at < r.base + r.size and at + size > r.base)
+            return none
+        let r = Region(at, size, kind, zero_bytes(size // _page), protect)
+        me._add_region(r)
+        return r
+    func commit(r: Region, at0: int, size: int, protect: int) -> bool
+        let at = at0 & ~4095
+        let n = at0 + size + 4095 - at & ~4095
+        if at < r.base or at + n > r.base + r.size
+            return false
+        if hardware.memory_total() - hardware.memory_used() < n + 24 * 1048576
+            return false
+        if not my.space.map(at, n, _right(protect))
+            return false
+        r.pages.fill((at - r.base) // _page, n // _page, protect & 0xff)
+        my.memory += n
+        return true
+    func release(r: Region)
+        my.space.unmap(r.base, r.size)
+        my.memory = max(0, my.memory - r.size)
+        my.regions.remove(r)
+    ## Memory for the kernel's own use inside of the program.
+    func give(size: int) -> int
+        let r = me.reserve(0, size, 4)!
+        me.commit(r, r.base, size, 4)
+        return r.base
+    func _alloc(at: int, size: int, how: int, protect: int) -> int
+        if size <= 0
+            return -87
+        if how & 0x2000 != 0 or at == 0
+            if at != 0 and how & 0x1000 != 0
+                # committing something that is reserved already is fine
+                let old = me.region(at)
+                if old != none
+                    return if me.commit(old!, at, size, protect) then at & ~4095 else -487
+            let r = me.reserve(at, size + (at & 0xffff), protect)
+            if r == none
+                return if at == 0 then -8 else -487
+            if how & 0x1000 != 0 and not me.commit(r!, r!.base, r!.size, protect)
+                me.release(r!)
+                return -8
+            return if at == 0 then r!.base else at & ~0xffff
+        let r = me.region(at)
+        if r == none
+            return -487
+        if how & 0x80000 != 0
+            return at & ~4095
+        return if me.commit(r!, at, size, protect) then at & ~4095 else -8
+    func _release(at: int, size: int, how: int) -> int
+        let r = me.region(at)
+        if r == none
+            return -487
+        if how & 0x8000 != 0
+            if at != r!.base
+                return -87
+            me.release(r!)
+            return 1
+        let a = at & ~4095
+        let n = if size == 0 then r!.size else at + size + 4095 - a & ~4095
+        my.space.unmap(a, n)
+        r!.pages.fill((a - r!.base) // _page, min(n // _page, r!.pages.length() - (a - r!.base) // _page), 0)
+        my.memory = max(0, my.memory - n)
+        return 1
+    func _protect(at: int, size: int, protect: int, old: int) -> int
+        let r = me.region(at)
+        if r == none
+            return -487
+        let i = (at - r!.base) // _page
+        let n = (at + size + 4095 & ~4095) - (at & ~4095)
+        if i + n // _page > r!.pages.length() or r!.pages[i] == 0
+            return -487
+        if old != 0
+            me.put(old, r!.pages[i], 4)
+        r!.pages.fill(i, n // _page, protect & 0xff)
+        my.space.protect(at & ~4095, n, _right(protect))
+        return 1
+    func _query(at: int, into: int) -> int
+        let b = zero_bytes(48)
+        let page = at & ~4095
+        if at < 0 or at > 0x7FFFFFFEFFFF
+            return 0
+        b.set_number(0, page, 8)
+        let r = me.region(at)
+        if r == none
+            var next = 0x7FFFFFFF0000
+            for k in my.regions
+                if k.base > at
+                    next = k.base
+                    break
+            b.set_number(24, next - page, 8)
+            b.set_number(32, 0x10000, 4)
+            b.set_number(36, 1, 4)
+        else
+            let q = r!
+            let i = (page - q.base) // _page
+            var n = i
+            while n < q.pages.length() and q.pages[n] == q.pages[i]
+                n += 1
+            b.set_number(8, q.base, 8)
+            b.set_number(16, q.first, 4)
+            b.set_number(24, (n - i) * _page, 8)
+            b.set_number(32, if q.pages[i] == 0 then 0x2000 else 0x1000, 4)
+            b.set_number(36, q.pages[i], 4)
+            b.set_number(40, q.kind, 4)
+        me.write(into, b)
+        return 48
+    ## Stacks grow when they are touched.
+    func grow(at: int) -> bool
+        let r = me.region(at)
+        if r == none or not r!.stack
+            return false
+        let i = (at - r!.base) // _page
+        if r!.pages[i] != 0 or i < 4 # the last pages stay a wall
+            return false
+        let from = max(4, i - 15)
+        return me.commit(r!, r!.base + from * _page, (i - from + 1) * _page, 4)
+    func write(at: int, data: bytes) -> bool
+        if my.space.write(at, data)
+            return true
+        me.grow(at)
+        me.grow(at + data.length() - 1)
+        return my.space.write(at, data)
+    func put(at: int, value: int, size: int = 8) -> bool
+        let b = zero_bytes(size)
+        b.set_number(0, value, size)
+        return me.write(at, b)
+    func get(at: int, size: int = 8) -> int = my.space.get(at, size)
+    ## Writes text in the 16-bit form; returns its length without the zero.
+    func put_wide(at: int, t: text, room: int) -> int
+        let u: [int] = wide(t)
+        let n = min(u.length(), max(0, room - 1))
+        if at != 0 and room > 0
+            let b = zero_bytes(n * 2 + 2)
+            for i in 0..<n
+                b.set_number(i * 2, u[i], 2)
+            me.write(at, b)
+        return u.length()
+    func wide_at(at: int) -> text = if at == 0 then "" else my.space.wide_text(at)
+
+    # ------------------------------------------------ handles
+    func hold(t: Thing, at: int = 0) -> int
+        var h = at
+        if h == 0
+            my.next_handle += 4
+            h = my.next_handle
+        t.uses += 1
+        if t.pipe != none
+            if t.kind == "writer"
+                t.pipe!.writers += 1
+            else
+                t.pipe!.readers += 1
+        my.handles[h] = t
+        return h
+    func thing(h: int, t: Thread) -> Thing?
+        if h == -1 or h == 0xffffffff
+            return my.self
+        if h == -2 or h == 0xfffffffe
+            return t.self
+        return my.handles.get(h & ~3)
+    func drop(h: int) -> bool
+        let t = my.handles.get(h & ~3)
+        if t == none
+            return false
+        my.handles.remove(h & ~3)
+        _let_go(t!)
+        return true
+
+    # ------------------------------------------------ program files
+    ## Loads a program file and everything it needs. New modules are added to 'fresh', the needed ones first.
+    func load(path: text, img: image.Image, fresh: [Module]) -> Module
+        var base = img.base
+        if base & 0xffff != 0 or base < 0x10000 or my.regions.any(r -> base < r.base + r.size and base + img.size > r.base)
+            base = 0
+        let r = me.reserve(base, img.size, 0x80, 0x1000000)!
+        base = r.base
+        let m = image.relocate(img, base)
+        let module = Module(img.name, path, base, img)
+        my.modules.add(module)
+        for need in image.needs(img)
+            let from = me._library(need.library, path, fresh)
+            for (name, place, text_at) in need.functions
+                m.set_number(place, me._function(from, need.library, name, base + text_at), 8)
+        if not me.commit(r, base, img.size, 0x40)
+            fail error("there is not enough memory for '{img.name}'", kind: "program")
+        my.space.write(base, m)
+        r.pages.fill(0, r.pages.length(), 2)
+        my.space.protect(base, 4096, 1)
+        for s in img.sections
+            let p = if s.flags & 0x20000000 != 0 then (if s.flags & 0x80000000 != 0 then 0x40 else 0x20) else if s.flags & 0x80000000 != 0 then 4 else 2
+            let n = s.size + 4095 & ~4095
+            if n > 0
+                r.pages.fill(s.at // _page, min(n // _page, r.pages.length() - s.at // _page), p)
+                my.space.protect(base + s.at, n, _right(p))
+        fresh.add(module)
+        return module
+    func _library(name: text, near: text, fresh: [Module]) -> Module
+        let old = my.modules.find_where(m -> m.name == name and m.image.name != "windows.dll")
+        if old != none
+            return old!
+        # a library that lies next to the program, unless it is one of the system
+        if name not in _system
+            for p in [storage.join(storage.parent(near), name), storage.join(my.folder, name)]
+                if storage.exists(p) and not storage.is_folder(p)
+                    return me.load(p, image.read(p, name, storage.read(p)), fresh)
+            if not name.starts_with("api-ms-") and not name.starts_with("ext-ms-") and not name.ends_with(".drv")
+                fail error("the library '{name}' is missing. Put it next to the program.", kind: "library")
+        return my.modules[0]
+    func _function(m: Module, library: text, name: text, text_at: int) -> int
+        if name[0] == "#"
+            let n = name.drop(1).to_int()!
+            if m.base != my.helper
+                return m.base + (m.image.ordinals.get(n) or 0)
+            let k = _numbers.get("{library.before(".")}{n}")
+            if k != none
+                return m.base + m.image.exports[k!]
+        else if name in m.image.exports
+            return m.base + m.image.exports[name]
+        # a small piece of code that tells the kernel what is missing
+        if my._thunks == 0 or my._thunk_at > my._thunks + 60000
+            my._thunks = me.give(65536)
+            my._thunk_at = my._thunks
+            my.space.protect(my._thunks, 65536, 7)
+        var place = text_at
+        if name[0] == "#"
+            place = my._thunk_at
+            my.space.write(place, bytes("{library} {name}").plus(zero_bytes(1)))
+            my._thunk_at += 64
+        let code = bytes([0xB8, 99, 0, 0, 0, 0x48, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, 0x0F, 0x05, 0xC3])
+        code.set_number(7, place, 8)
+        my.space.write(my._thunk_at, code)
+        my._thunk_at += 32
+        return my._thunk_at - 32
+    _thunks = 0
+    _thunk_at = 0
+
+    # ------------------------------------------------ threads
+    func new_thread(start: int, a: int, b: int, size0: int) -> Thread
+        let size = clamp(size0 + 0xffff & ~0xffff, 0x40000, 0x4000000)
+        let r = me.reserve(0, size, 4)!
+        r.stack = true
+        let top = r.base + size
+        me.commit(r, top - 0x10000, 0x10000, 4)
+        let block = me.give(0x3000)
+        my.next_thread += 4
+        let id = my.id * 1000 + my.next_thread
+        me.put(block, -1)
+        me.put(block + 0x08, top)
+        me.put(block + 0x10, r.base + 0x4000)
+        me.put(block + 0x30, block)
+        me.put(block + 0x40, my.id)
+        me.put(block + 0x48, id)
+        me.put(block + 0x60, my._peb)
+        me.put(block + 0x1478, r.base)
+        let core = hardware.new_thread(my.space, start, top - 0x108, block)
+        core.set_register(1, a)
+        core.set_register(2, b)
+        let t = Thread(id, me, core, block, r.base)
+        t.self = Thing("thread")
+        t.self!.thread = t
+        my.threads.add(t)
+        return t
+    _peb = 0
+    func end_thread(t: Thread, code: int)
+        if t.ended
+            return
+        t.ended = true
+        t.code = code
+        t.waits = none
+        my.threads.remove_if(k -> k.id == t.id)
+        t.core.remove()
+        for k in my.handles.values()
+            if k.kind == "mutex" and k.owner != none and k.owner!.id == t.id
+                k.owner = none
+        if not my.ended
+            let r = me.region(t.low)
+            if r != none
+                me.release(r!)
+            if my.threads.is_empty()
+                me.stop(code)
+    ## Ends the program and gives everything back.
+    func stop(code: int)
+        if my.ended
+            return
+        my.ended = true
+        my.code = code
+        for f in my.on_end
+            f()
+        for t in my.threads.copy()
+            me.end_thread(t, code)
+        for h in my.handles.keys()
+            me.drop(h)
+        if code != 0 and my.words.trim() != "" and my.trouble == ""
+            for f in on_crash
+                f(my.name, my.words.trim())
+        my.space.remove()
+        my.regions.clear()
+        list.remove_if(p -> p.id == my.id)
+    func crash(why: text)
+        my.trouble = why
+        say "program {my.name}: {why}"
+        if my.console != none
+            my.console!.say("\n\e[91m{my.name} was stopped: {why}\e[0m")
+        else
+            for f in on_crash
+                f(my.name, why)
+        me.stop(-1)
+## Windows and drawing of a program; filled by windows.mcode
+interface Extra
+    func call(t: Thread, number: int, at: int) -> bool
+let list: [Process] = []
+## Writes every call of a program into the log; on while the file /System/trace exists.
+let trace = [false]
+let on_crash: [func(text, text)] = []
+let make_gui: [(Process) -> Extra] = []
+let open_document: [func(text)] = [] # files and addresses that a program wants to open
+
+func wide(t: text) -> [int]
+    let out: [int] = []
+    for c in t.chars()
+        let k = c.code()
+        if k > 0xffff
+            out.add(0xD800 | k - 0x10000 >> 10)
+            out.add(0xDC00 | (k - 0x10000 & 0x3ff))
+        else
+            out.add(k)
+    return out
+func wide_bytes(t: text) -> bytes
+    let u = wide(t)
+    let b = zero_bytes(u.length() * 2 + 2)
+    for (i, k) in u.indexed()
+        b.set_number(i * 2, k, 2)
+    return b
+func _let_go(t: Thing)
+    t.uses -= 1
+    if t.pipe != none
+        if t.kind == "writer"
+            t.pipe!.writers -= 1
+        else
+            t.pipe!.readers -= 1
+    if t.uses > 0
+        return
+    if t.file != none
+        let f = t.file!
+        f.uses -= 1
+        try
+            f.file.save()
+            if f.uses <= 0
+                _open_files.remove(f.path.lower())
+                f.file.volume.drive.flush()
+                storage.state.changes += 1
+                if t.delete
+                    storage.remove(f.path)
+        catch e
+            say "file {f.path}: {e.message}"
+
+let _system = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "gdi32full.dll", "advapi32.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll", "comctl32.dll", "comdlg32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msimg32.dll", "winmm.dll", "ws2_32.dll", "bcrypt.dll", "bcryptprimitives.dll", "crypt32.dll", "psapi.dll", "version.dll", "imm32.dll", "uxtheme.dll", "dwmapi.dll", "shcore.dll", "userenv.dll", "winhttp.dll", "wininet.dll", "iphlpapi.dll", "secur32.dll", "setupapi.dll", "dbghelp.dll", "powrprof.dll", "rpcrt4.dll", "opengl32.dll", "wsock32.dll", "netapi32.dll", "normaliz.dll", "hid.dll", "cfgmgr32.dll", "windows.dll", "msvcp_win.dll", "win32u.dll"}
+let _numbers = {"comctl3217": "InitCommonControls", "comctl32410": "SetWindowSubclass", "comctl32413": "DefSubclassProc", "ws2_323": "closesocket", "ws2_328": "htonl", "ws2_329": "htons", "ws2_3214": "ntohl", "ws2_3215": "ntohs", "ws2_3223": "socket", "ws2_32111": "WSAGetLastError", "ws2_32112": "WSASetLastError", "ws2_32115": "WSAStartup", "ws2_32116": "WSACleanup"}
+let _helper: [image.Image] = []
+let _next = [100]
+let _names: {text: Thing} = {} # things that several programs know by name
+
+## Quotes words that have spaces, as programs expect them.
+func command_line(words: [text]) -> text = [if w == "" or " " in w then "\"" + w.replace("\"", "\\\"") + "\"" else w for w in words].join(" ")
+func is_windowed(path: text) -> bool
+    let f = storage.open(path).read(0, 4096)
+    let h = if f.length() < 512 then 0 else f.u32(0x3C)
+    return h > 0 and h + 100 < f.length() and f.u16(h + 24 + 68) == 2
+## Starts a program. The console may be missing for programs with windows.
+func start(path: text, line: text, out: console.Console?, folder: text, streams: [Thing] = []) -> Process
+    let name = storage.name_of(path)
+    let img = image.read(path, name, storage.read(path))
+    trace[0] = storage.exists("/System/trace")
+    if _helper.is_empty()
+        _helper.add(image.read("", "windows.dll", embed("../assets/windows.dll")))
+    _next[0] = _next[0] + 4
+    let p = Process(_next[0], name, path, hardware.new_space(), if img.windowed then none else out, folder)
+    p.started = hardware.ticks()
+    p.self = Thing("process")
+    p.self!.process = p
+    let fresh: [Module] = []
+    try
+        p.helper = _helper[0].base
+        p.load("/System/windows.dll", _helper[0], fresh)
+        p._peb = p.give(0x2000)
+        # the page that all programs share with the system
+        let page = p.reserve(0x7FFE0000, 4096, 2)!
+        p.commit(page, 0x7FFE0000, 4096, 4)
+        p.put(0x7FFE0004, 0x0FA00000, 4)
+        p.put(0x7FFE026C, 10, 4)
+        p.exe = p.load(path, img, fresh)
+        let exe = p.exe!
+        p.put(p._peb + 0x10, exe.base)
+        p.put(p._peb + 0x18, p._peb + 0x800)
+        p.put(p._peb + 0x20, p._peb + 0x1000)
+        p.put(p._peb + 0x30, 0x10)
+        p.put(p._peb + 0xB8, 1, 4)
+        p.put(p._peb + 0x118, 10, 4)
+        p.put(p._peb + 0x120, 19045, 2)
+        # what the program is told at its start
+        let info = p.give(0x18000 + line.length() * 2)
+        var at = info + 0x100
+        func place(t: text) -> int
+            let b = wide_bytes(t)
+            p.space.write(at, b)
+            let was = at
+            at += b.length() + 15 & ~15
+            return was
+        p.put(info, place(line))
+        p.put(info + 8, place(to_windows(path)))
+        p.put(info + 16, place(to_windows(folder)))
+        let e = {"ALLUSERSPROFILE": "C:\\System\\AppData", "APPDATA": "C:\\System\\AppData", "COMPUTERNAME": "MCODE-OS", "ComSpec": "C:\\Windows\\System32\\cmd.exe", "HOMEDRIVE": "C:", "HOMEPATH": "\\", "LOCALAPPDATA": "C:\\System\\AppData", "NUMBER_OF_PROCESSORS": "1", "OS": "Windows_NT", "PATH": "C:\\Programs;C:\\Windows\\System32", "PATHEXT": ".COM;.EXE;.BAT", "PROCESSOR_ARCHITECTURE": "AMD64", "SystemDrive": "C:", "SystemRoot": "C:\\Windows", "TEMP": "C:\\System\\Temp", "TERM": "xterm-256color", "TMP": "C:\\System\\Temp", "USERNAME": "user", "USERPROFILE": "C:\\", "windir": "C:\\Windows"}
+        let all = zero_bytes(0)
+        for k, v in e
+            all.extend_with(wide_bytes("{k}={v}"))
+        all.extend_with(zero_bytes(4))
+        p.space.write(at, all)
+        p.put(info + 24, at)
+        at += all.length() + 15 & ~15
+        p.put(info + 32, exe.base)
+        p.put(info + 40, if p.console == none then 0 else 1)
+        p.put(info + 48, at)
+        p.put(info + 56, fresh.length())
+        for m in fresh
+            p.put(at, m.base)
+            at += 8
+        let input_ = Thing(if p.console == none then "nothing" else "input")
+        let output = Thing(if p.console == none then "nothing" else "output")
+        p.hold(streams.get(0) or input_, 0x3FC)
+        p.hold(streams.get(1) or output, 0x400)
+        p.hold(streams.get(2) or output, 0x404)
+        for d in ["/System/Temp", "/System/AppData"]
+            if not storage.exists(d)
+                storage.create_folder(d)
+        p.new_thread(p.helper + _helper[0].exports["mc_start"], info, 0, exe.image.stack)
+        list.add(p)
+    catch e
+        p.ended = true
+        for t in p.threads
+            t.core.remove()
+        p.space.remove()
+        fail e
+    say "program {name}: started, {fresh.length() - 2} libraries of its own"
+    return p
+
+# ------------------------------------------------ the scheduler
+let _turn = [0]
+## Lets programs work for some milliseconds. Returns true when one of them could go on at once.
+func run(milliseconds: int) -> bool
+    if list.is_empty()
+        return false
+    let end = hardware.ticks() + milliseconds
+    let now = time.now().timestamp
+    let clock = int(now * 1000) * 10000 + 116444736000000000
+    for p in list
+        # interrupt time and system time in the shared page
+        let t = hardware.ticks() * 10000
+        for (at, v) in [(0x7FFE0008, t), (0x7FFE0014, clock)]
+            p.put(at + 8, v >> 32, 4)
+            p.put(at, v)
+        p.put(0x7FFE0320, hardware.ticks(), 8)
+    var busy = true
+    while busy and hardware.ticks() < end
+        busy = false
+        for p in list.copy()
+            for t in p.threads.copy()
+                if t.ended or t.paused > 0
+                    continue
+                if t.waits != none
+                    let f = t.waits!
+                    var r: int? = none
+                    try
+                        r = f()
+                    catch e
+                        say "program {p.name}: {e.message}"
+                        r = -1
+                    if r == none or t.ended
+                        continue
+                    t.waits = none
+                    t.core.set_result(r!)
+                busy = true
+                let began = hardware.micros()
+                _go(p, t)
+                p.busy += hardware.micros() - began
+                if hardware.ticks() >= end
+                    return true
+    return busy
+func _go(p: Process, t: Thread)
+    let end = hardware.ticks() + 2
+    while not t.ended and not p.ended and t.waits == none and t.paused == 0
+        let stop = t.core.run()
+        match stop
+            TimeOver -> return
+            Call(number, at) ->
+                if trace[0]
+                    say "{p.name} {t.id}: {number} {[p.get(at + i * 8) for i in 0..5].map(v -> "{v:x}").join(" ")}"
+                try
+                    _call(p, t, number, at)
+                catch e
+                    say "program {p.name}: call {number}: {e.message} at {e.place}"
+                    if not t.ended
+                        t.core.set_result(if e.kind == "file" then -5 else -31)
+                if hardware.ticks() >= end
+                    return
+            Failed(reason, address) ->
+                if reason == 14 and p.grow(address)
+                    continue
+                _raise(p, t, reason, address)
+let _codes = {0: 0xC0000094, 1: 0x80000004, 3: 0x80000003, 4: 0xC0000095, 5: 0xC000008C, 6: 0xC000001D, 13: 0xC0000005, 14: 0xC0000005, 16: 0xC0000090, 17: 0x80000002, 19: 0xC0000090}
+## Tells the program about its mistake; most only end then.
+func _raise(p: Process, t: Thread, reason: int, address: int)
+    var code = _codes.get(reason) or 0xC0000005
+    let r = p.region(address)
+    if reason == 14 and r != none and r!.stack
+        code = 0xC00000FD
+        p.commit(r!, r!.base + _page, 3 * _page, 4) # room to say goodbye
+    let c = t.core.context()
+    let at = t.core.position()
+    if reason == 3
+        c.set_number(0xF8, at - 1, 8)
+    let base = t.core.stack() - 0x700 & ~15
+    let rec = zero_bytes(0x98)
+    rec.set_number(0, code, 4)
+    rec.set_number(16, at, 8)
+    if code == 0xC0000005 or code == 0xC00000FD
+        let e = t.core.register(8)
+        rec.set_number(24, 2, 4)
+        rec.set_number(32, if e & 16 != 0 then 8 else if e & 2 != 0 then 1 else 0, 8)
+        rec.set_number(40, if reason == 14 then address else -1, 8)
+    t.raised += 1
+    if t.raised > 200 or not p.write(base + 0x100, c) or not p.write(base + 0x20, rec)
+        p.crash(_explain(p, code, at, address))
+        return
+    t.core.set_register(1, base + 0x20)
+    t.core.set_register(2, base + 0x100)
+    t.core.set_register(5, base - 0x28)
+    t.core.set_register(6, p.helper + _helper[0].exports["mc_exception"])
+func _explain(p: Process, code: int, at: int, address: int) -> text
+    let m = p.modules.find_where(m -> at >= m.base and at < m.base + m.image.size)
+    let where = if m == none then "at {at:x}" else "in {m!.name} at {at - m!.base:x}"
+    return match code
+        0xC0000005 -> "it used memory that does not belong to it (address {address:x}, {where})"
+        0xC00000FD -> "a function called itself too often ({where})"
+        0xC0000094 -> "it divided by zero ({where})"
+        0xC000001D -> "it uses an instruction that this processor does not have ({where})"
+        0xE06D7363, 0x20474343 -> "nobody handled an error that it raised"
+        else -> "error {code:X} ({where})"
+
+# ------------------------------------------------ what programs ask for
+func _error(e: error) -> int
+    let m = e.message
+    return if "does not exist" in m then -2 else if "is a folder" in m or "needed by the system" in m or "only for reading" in m then -5 else if "exists" in m then -183 else if "full" in m or "enough" in m then -112 else if "not empty" in m then -145 else if "name" in m then -123 else -5
+func _stat(p: Process, i: storage.Item?, kind: int, size: int, into: int)
+    let b = zero_bytes(40)
+    b.set_number(0, size, 8)
+    b.set_number(8, kind, 8)
+    let when = if i == none or i!.changed == 0 then 1735689600 else i!.changed
+    b.set_number(16, _file_time(when), 8)
+    b.set_number(24, if kind == 2 then 0x10 else 0x20, 8)
+    b.set_number(32, if i == none then 0 else hash_of(i!.path.lower()), 8)
+    p.write(into, b)
+func hash_of(t: text) -> int
+    var h = 5381
+    for b in bytes(t)
+        h = h * 33 ^ b
+    return h & 0x7fffffffffff
+## Seconds since 1970 (local clock of the computer) as Windows counts time.
+func _file_time(s: int) -> int = (s + 11644473600) * 10000000
+func _finish(t: Thread, r: int) = t.core.set_result(r)
+
+func _ready(o: Thing, t: Thread) -> bool
+    return match o.kind
+        "event" -> o.on
+        "mutex" -> o.owner == none or o.owner!.ended or o.owner!.id == t.id
+        "semaphore" -> o.count > 0
+        "timer" -> _timer(o)
+        "port" -> not o.queue.is_empty()
+        "thread" -> o.thread!.ended
+        "process" -> o.process!.ended
+        "input" -> t.process.console == none or not t.process.console!.waiting.is_empty() or not t.process.console!.keys.is_empty() or t.process.console!.ended
+        "reader" -> o.pipe!.data.length() > 0 or o.pipe!.writers <= 0
+        else -> true
+func _timer(o: Thing) -> bool
+    if o.due >= 0 and hardware.ticks() >= o.due
+        o.on = true
+        o.due = if o.period > 0 then hardware.ticks() + o.period else -1
+    return o.on
+func _take(o: Thing, t: Thread)
+    match o.kind
+        "event", "timer" ->
+            if not o.manual
+                o.on = false
+        "mutex" ->
+            o.count = if o.owner != none and o.owner!.id == t.id and not o.owner!.ended then o.count + 1 else 1
+            o.owner = t
+        "semaphore" -> o.count -= 1
+        else -> pass
+func _wait(p: Process, t: Thread, things: [Thing], all: bool, ms: int)
+    let end = if ms >= 0xffffffff then -1 else hardware.ticks() + ms
+    t.wait(() -> _look(things, all, t, end))
+func _look(things: [Thing], all: bool, t: Thread, end: int) -> int?
+    if all
+        if things.all(o -> _ready(o, t))
+            for o in things
+                _take(o, t)
+            return 0
+    else
+        for (i, o) in things.indexed()
+            if _ready(o, t)
+                _take(o, t)
+                return i
+    return if end >= 0 and hardware.ticks() >= end then 258 else none
+
+func _open(p: Process, name: text, access: int, how: int, flags: int) -> int
+    let up = name.upper()
+    if up == "NUL" or up == "\\\\.\\NUL"
+        return p.hold(Thing("nothing"))
+    if up == "CONIN$" or up == "CONOUT$" or up == "CON"
+        if p.console == none
+            return -6
+        return p.hold(Thing(if up == "CONIN$" or (up == "CON" and access & 0x80000000 != 0) then "input" else "output"))
+    let path = from_windows(name, p.folder)
+    if path.starts_with("/EFI")
+        return -5
+    let i = storage.info(path)
+    if (path == "/" or (i != none and i!.folder))
+        if flags & 0x02000000 == 0
+            return -5
+        let t = Thing("folder")
+        t.path = path
+        return p.hold(t)
+    let there = i != none
+    if (how == 3 or how == 5) and not there
+        return if storage.is_folder(storage.parent(path)) then -2 else -3
+    if how == 1 and there
+        return -80
+    if not there and not storage.is_folder(storage.parent(path))
+        return -3
+    let key = path.lower()
+    var f = _open_files.get(key)
+    if f == none
+        f = Shared(storage.open(path, true), path)
+        _open_files[key] = f!
+    let s = f!
+    s.uses += 1
+    if there and (how == 2 or how == 5)
+        s.file.resize(0)
+    let t = Thing("file")
+    t.file = s
+    t.path = path
+    t.reads = access & 0x80000000 != 0 or access & 0x10000001 != 0
+    t.writes = access & 0x40000000 != 0 or access & 0x10000006 != 0
+    t.on = access & 4 != 0 and access & 0x40000002 == 0 # only at the end
+    t.delete = flags & 0x04000000 != 0
+    return p.hold(t) | (if there and how in [2, 4] then 1 else 0)
+func _read(p: Process, t: Thread, o: Thing, into: int, n: int, at: int)
+    match o.kind
+        "file" ->
+            let from = if at >= 0 then at else o.at
+            let b = o.file!.file.read(from, n)
+            o.at = from + b.length()
+            _finish(t, if b.length() == 0 or p.write(into, b) then b.length() else -998)
+        "nothing" -> _finish(t, 0)
+        "input" -> t.wait(() -> _read_line(p, o, into, n))
+        "reader" -> t.wait(() -> _read_pipe(p, o, into, n))
+        else -> _finish(t, -5)
+func _hand_out(p: Process, o: Thing, into: int, n: int) -> int
+    let b = o.left.slice(0, min(n, o.left.length()))
+    o.left = o.left.slice(b.length())
+    p.write(into, b)
+    return b.length()
+func _read_line(p: Process, o: Thing, into: int, n: int) -> int?
+    if n == 0
+        return 0
+    if o.left.length() > 0
+        return _hand_out(p, o, into, n)
+    let c = p.console!
+    c.raw = false
+    if not c.waiting.is_empty()
+        o.left = bytes(c.waiting.remove_at(0).replace("\r", "").replace("\n", "\r\n"))
+        return _hand_out(p, o, into, n)
+    if c.ended
+        c.ended = false
+        return 0
+    return none
+func _read_pipe(p: Process, o: Thing, into: int, n: int) -> int?
+    let d = o.pipe!.data
+    if d.length() > 0
+        let b = d.slice(0, min(n, d.length()))
+        o.pipe!.data = d.slice(b.length())
+        p.write(into, b)
+        return b.length()
+    return if o.pipe!.writers <= 0 then -109 else none
+func _write(p: Process, t: Thread, o: Thing, from: int, n: int, at: int)
+    let b = if n == 0 then zero_bytes(0) else p.space.read(from, n)
+    if b == none
+        _finish(t, -998)
+        return
+    match o.kind
+        "file" ->
+            if not o.writes
+                _finish(t, -5)
+                return
+            let f = o.file!.file
+            let to = if at >= 0 then at else if o.on then f.size() else o.at
+            f.write(to, b!)
+            o.at = to + n
+            _finish(t, n)
+        "output" ->
+            if p.console != none
+                p.console!.write(text(b!))
+            _finish(t, n)
+        "nothing" ->
+            if p.console == none
+                p.words = (p.words + text(b!)).chars().take(600).join("")
+            _finish(t, n)
+        "writer" ->
+            if o.pipe!.readers <= 0
+                _finish(t, -232)
+            else
+                t.wait(() -> _write_pipe(o, b!))
+        else -> _finish(t, -5)
+func _write_pipe(o: Thing, b: bytes) -> int?
+    if o.pipe!.readers > 0 and o.pipe!.data.length() > 1 << 20
+        return none
+    o.pipe!.data.extend_with(b)
+    return b.length()
+
+let _keys = {"backspace": 8, "tab": 9, "enter": 13, "shift": 16, "ctrl": 17, "alt": 18, "caps": 20, "esc": 27, "space": 32, "page up": 33, "page down": 34, "end": 35, "home": 36, "left": 37, "up": 38, "right": 39, "down": 40, "insert": 45, "delete": 46, "super": 91, "-": 189, "=": 187, "[": 219, "]": 221, ";": 186, "'": 222, "`": 192, "\\": 220, ",": 188, ".": 190, "/": 191, "pad *": 106, "pad +": 107, "pad -": 109, "pad .": 110, "pad /": 111, "pad enter": 13}
+## The number that Windows gives to a key.
+func key_number(name: text) -> int
+    if name.length() == 1 and (name[0].is_letter() or name[0].is_digit())
+        return name.upper()[0].code()
+    if name.length() >= 2 and name[0] == "f" and name.drop(1).to_int() != none
+        return 111 + name.drop(1).to_int()!
+    if name.starts_with("pad ") and name.drop(4).to_int() != none
+        return 96 + name.drop(4).to_int()!
+    return _keys.get(name) or 0
+func _read_key(p: Process, into: int) -> int?
+    let c = p.console
+    if c == none
+        return -6
+    c!.raw = true
+    if c!.keys.is_empty()
+        return none
+    let k = c!.keys.remove_at(0)
+    let letter = if k.letter != "" then k.letter.code() else if k.name == "enter" then 13 else if k.name == "backspace" then 8 else if k.name == "tab" then 9 else if k.name == "esc" then 27 else if k.ctrl and k.name.length() == 1 and k.name.is_letter() then k.name.code() - 96 else 0
+    p.put(into, key_number(k.name))
+    p.put(into + 8, letter)
+    p.put(into + 16, (if k.shift then 16 else 0) + (if k.ctrl then 8 else 0) + (if k.alt then 2 else 0))
+    return 1
+
+## Finds the program for a command: as written, with .exe, next to the caller or in /Programs.
+func find_program(name: text, folder: text) -> text?
+    for base in [from_windows(name, folder), "/Programs/" + storage.name_of(name.replace("\\", "/"))]
+        for e in ["", ".exe"]
+            if storage.exists(base + e) and not storage.is_folder(base + e)
+                return base + e
+    return none
+func _first_word(line: text) -> text
+    let l = line.trim()
+    return if l.starts_with("\"") then l.drop(1).before("\"") else l.before(" ")
+
+func _call(p: Process, t: Thread, number: int, at: int)
+    if number >= 100
+        if p.gui == none and not make_gui.is_empty()
+            p.gui = make_gui[0](p)
+        if p.gui == none or not p.gui!.call(t, number, at)
+            _finish(t, 0)
+        return
+    func a(i: int) -> int = p.get(at + i * 8)
+    match number
+        1 ->
+            let h = a(1)
+            let o = if h == 0 then p.self else p.thing(h, t)
+            if o == none or o!.process == none
+                _finish(t, -6)
+                return
+            let other = o!.process!
+            _finish(t, 1)
+            other.stop(a(0) & 0xffffffff)
+        2 ->
+            let o = if a(1) == 0 then t.self else p.thing(a(1), t)
+            if o != none and o!.thread != none
+                let k = o!.thread!
+                if k.id != t.id
+                    _finish(t, 1)
+                k.process.end_thread(k, a(0) & 0xffffffff)
+        3 -> _finish(t, p._alloc(a(0), a(1), a(2) & 0xffffffff, a(3) & 0xffffffff))
+        4 -> _finish(t, p._release(a(0), a(1), a(2) & 0xffffffff))
+        5 -> _finish(t, p._protect(a(0), a(1), a(2) & 0xffffffff, a(3)))
+        6 -> _finish(t, p._query(a(0), a(1)))
+        7 ->
+            let k = p.new_thread(a(5), a(0), a(1), if a(2) == 0 then p.exe!.image.stack else a(2))
+            if a(3) & 4 != 0
+                k.paused = 1
+            p.put(a(4), k.id, 4)
+            _finish(t, p.hold(k.self!))
+        8 ->
+            let things: [Thing] = []
+            for i in 0..<(a(0) & 0xffffffff)
+                let o = p.thing(p.get(a(1) + i * 8), t)
+                if o == none
+                    _finish(t, -6)
+                    return
+                things.add(o!)
+            _wait(p, t, things, a(2) & 0xffffffff != 0, a(3) & 0xffffffff)
+        9 -> _new_thing(p, t, a(0), a(1), a(2), p.wide_at(a(3)), a(4) == 1)
+        10 ->
+            let o = p.thing(a(0), t)
+            if o == none
+                _finish(t, -6)
+            else
+                _signal(p, t, o!, a(1), a(2), a(3))
+        11 -> _finish(t, if a(0) in [-1, -2] or p.drop(a(0)) then 1 else -6)
+        12 ->
+            let o = p.thing(a(0), t)
+            if o == none
+                _finish(t, -6)
+            else
+                let h = p.hold(o!)
+                if a(1) & 1 != 0
+                    p.drop(a(0))
+                _finish(t, h)
+        13 ->
+            try
+                _finish(t, _open(p, p.wide_at(a(0)), a(1) & 0xffffffff, a(2) & 0xffffffff, a(3) & 0xffffffff))
+            catch e
+                _finish(t, _error(e))
+        14, 15 ->
+            let o = p.thing(a(0), t)
+            if o == none
+                _finish(t, -6)
+                return
+            try
+                if number == 14
+                    _read(p, t, o!, a(1), a(2) & 0xffffffff, a(3))
+                else
+                    _write(p, t, o!, a(1), a(2) & 0xffffffff, a(3))
+            catch e
+                _finish(t, _error(e))
+        16 ->
+            let o = p.thing(a(0), t)
+            if o == none or o!.kind != "file"
+                _finish(t, if o == none then -6 else -1)
+                return
+            let how = a(2) & 3
+            let to = a(1) + (if how == 1 then o!.at else if how == 2 then o!.file!.file.size() else 0)
+            if to < 0
+                _finish(t, -131)
+            else
+                o!.at = to
+                _finish(t, to)
+        17 ->
+            let o = p.thing(a(0), t)
+            if o == none
+                _finish(t, -6)
+                return
+            match o!.kind
+                "file" -> _stat(p, storage.Item(o!.path, o!.path, false, o!.file!.file.size(), o!.file!.file.entry.changed), 1, o!.file!.file.size(), a(1))
+                "folder" -> _stat(p, storage.info(o!.path), 2, 0, a(1))
+                "input", "output" -> _stat(p, none, 3, 0, a(1))
+                "reader" -> _stat(p, none, 4, o!.pipe!.data.length(), a(1))
+                "writer" -> _stat(p, none, 4, 0, a(1))
+                "nothing" -> _stat(p, none, 5, 0, a(1))
+                else ->
+                    _finish(t, -6)
+                    return
+            _finish(t, 1)
+        18 ->
+            let o = p.thing(a(0), t)
+            if o == none or o!.kind != "file" or not o!.writes
+                _finish(t, -6)
+            else
+                o!.file!.file.resize(if a(1) < 0 then o!.at else a(1))
+                _finish(t, 1)
+        19 ->
+            try
+                _finish(t, _path(p, a(0), p.wide_at(a(1)), a(2), a(3)))
+            catch e
+                _finish(t, _error(e))
+        20 -> _finish(t, _find(p, t, p.wide_at(a(0)), a(1) & 0xffffffff, a(2)))
+        21 -> _finish(t, _clock(p, a(0)))
+        22 ->
+            let ms = a(0) & 0xffffffff
+            let end = hardware.ticks() + ms
+            _finish(t, 0)
+            t.waits = () -> _slept(ms, end)
+        23 -> _console(p, t, a(0), a(1), a(2))
+        24, 25 ->
+            let o = p.thing(a(0), t)
+            if o == none or o!.thread == none
+                _finish(t, 0xffffffff)
+                return
+            let k = o!.thread!
+            _finish(t, k.paused)
+            k.paused = if number == 24 then k.paused + 1 else max(0, k.paused - 1)
+        26, 27 ->
+            let o = p.thing(a(0), t)
+            if o == none or o!.thread == none or o!.thread!.ended
+                _finish(t, -6)
+                return
+            let k = o!.thread!
+            if number == 26
+                _finish(t, 1)
+                p.write(a(1), k.core.context())
+            else
+                let c = p.space.read(a(1), 1232)
+                if k.id != t.id
+                    _finish(t, 1)
+                if c != none
+                    k.core.set_context(c!)
+                    t.raised = 0
+        28 -> _load_library(p, t, p.wide_at(a(0)).lower(), a(1))
+        29 ->
+            if a(0) != 0
+                var n = storage.name_of(p.wide_at(a(0)).lower().replace("\\", "/"))
+                if "." not in n
+                    n += ".dll"
+                let m = p.modules.find_where(m -> m.name == n)
+                _finish(t, if m != none then m!.base else if n in _system then p.helper else 0)
+            else
+                let m = p.modules.find_where(m -> a(1) >= m.base and a(1) < m.base + m.image.size)
+                _finish(t, if m == none then 0 else m!.base)
+        30 ->
+            let m = p.modules.find_where(m -> m.base == a(0))
+            _finish(t, if m == none then 0 else p.put_wide(a(1), to_windows(m!.path), a(2) & 0xffffffff))
+        31 -> _process(p, t, at)
+        32 ->
+            say "{p.name}: {p.space.text(a(0)).trim_end()}"
+            _finish(t, 1)
+        33 -> _finish(t, p.put_wide(a(1), to_windows(from_windows(p.wide_at(a(0)), p.folder)), a(2)))
+        34 ->
+            let f = from_windows(p.wide_at(a(0)), p.folder)
+            if storage.is_folder(f)
+                p.folder = f
+                _finish(t, 1)
+            else
+                _finish(t, -3)
+        35 ->
+            _finish(t, _facts(p, a(0)))
+        36 ->
+            let o = p.thing(a(0), t)
+            _finish(t, if o == none then 0 else _about(o!, a(1)))
+        37 ->
+            let o = p.thing(a(0), t)
+            _finish(t, if o == none then -6 else if o!.thread != none then o!.thread!.code else if o!.process != none then o!.process!.code & 0xffffffff else -6)
+        38 ->
+            let b = zero_bytes(a(1) & 0xffffffff)
+            random_fill(b)
+            p.write(a(0), b)
+            _finish(t, 1)
+        39 ->
+            _finish(t, 1)
+            p.crash(_explain(p, a(1) & 0xffffffff, a(2), a(3)))
+        40 ->
+            let o = p.thing(a(0), t)
+            _finish(t, if o == none or o!.path == "" then -6 else p.put_wide(a(1), "\\\\?\\" + to_windows(o!.path), a(2)))
+        99 -> p.crash("it needs the Windows function '{p.space.text(at)}', which Mcode OS does not have")
+        else -> p.crash("it asked for something unknown ({number})")
+func random_fill(b: bytes)
+    b.copy_from(0, crypto.random_bytes(b.length()), 0, b.length())
+func _slept(ms: int, end: int) -> int? = if ms == 0 or (ms < 0xffffffff and hardware.ticks() >= end) then 0 else none
+func _clock(p: Process, kind: int) -> int
+    return match kind
+        0 -> int(time.now().timestamp * 10000000) + 116444736000000000
+        1 -> hardware.ticks()
+        2 -> settings.now.time_offset
+        3 -> hardware.micros()
+        else -> p.busy // 1000
+func _facts(p: Process, kind: int) -> int
+    return match kind
+        0 -> hardware.memory_total()
+        1 -> hardware.memory_used()
+        2 -> storage.free_space()
+        3 -> storage.total_space()
+        else -> p.memory
+func _about(o: Thing, kind: int) -> int
+    if kind == 1
+        return if o.process == none then 0 else o.process!.id
+    if kind == 3
+        return if o.kind == "map" then o.value else 0
+    return if o.thread == none then 0 else if kind == 0 then o.thread!.id else o.thread!.low
+func _new_thing(p: Process, t: Thread, kind: int, x: int, y: int, name: text, only_old: bool)
+    if kind == 6 # a pipe
+        let pipe = Pipe()
+        for (i, k) in ["reader", "writer"].indexed()
+            let o = Thing(k)
+            o.pipe = pipe
+            p.put(x + i * 8, p.hold(o))
+        _finish(t, 1)
+        return
+    let key = "{kind} {name.lower()}"
+    if name != "" and key in _names and _names[key].uses > 0
+        _finish(t, p.hold(_names[key]) | 1)
+        return
+    if only_old
+        _finish(t, -2)
+        return
+    let o = Thing(["", "event", "mutex", "semaphore", "timer", "port", "", "map"][kind])
+    match kind
+        1 ->
+            o.manual = x & 0xffffffff != 0
+            o.on = y & 0xffffffff != 0
+        2 ->
+            if x & 0xffffffff != 0
+                o.owner = t
+                o.count = 1
+        3 ->
+            o.count = x & 0xffffffff
+            o.most = y & 0xffffffff
+        4 -> o.manual = x != 0
+        7 -> o.value = x
+        else -> pass
+    if name != ""
+        _names[key] = o
+    _finish(t, p.hold(o))
+func _signal(p: Process, t: Thread, o: Thing, how: int, n: int, x: int)
+    var r = 1
+    match how
+        0 -> o.on = false
+        1 -> o.on = true
+        2 ->
+            if o.owner == none or o.owner!.id != t.id
+                r = -288
+            else
+                o.count -= 1
+                if o.count <= 0
+                    o.owner = none
+        3 ->
+            if o.count + n > o.most
+                r = -298
+            else
+                if x != 0
+                    p.put(x, o.count, 4)
+                o.count += n
+        4 ->
+            o.on = false
+            o.due = hardware.ticks() + n
+            o.period = x & 0xffffffff
+        5 -> o.due = -1
+        6 -> o.queue.add((n, p.get(x), p.get(x + 8)))
+        7 ->
+            if not o.queue.is_empty()
+                let (b, k, v) = o.queue.remove_at(0)
+                p.put(x, b)
+                p.put(x + 8, k)
+                p.put(x + 16, v)
+        else -> # let go, whatever it is
+            match o.kind
+                "event" -> o.on = true
+                "semaphore" -> o.count += 1
+                "mutex" -> o.owner = none
+                else -> pass
+    _finish(t, r)
+func _path(p: Process, op: int, name: text, second: int, flag: int) -> int
+    if name == ""
+        return -3
+    let path = from_windows(name, p.folder)
+    if path.starts_with("/EFI")
+        return -5
+    let i = storage.info(path)
+    match op
+        0 ->
+            if name.upper() == "NUL"
+                _stat(p, none, 5, 0, second)
+                return 1
+            if path == "/"
+                _stat(p, none, 2, 0, second)
+                return 1
+            if i == none
+                return if "*" in path or "?" in path then -123 else if storage.is_folder(storage.parent(path)) then -2 else -3
+            _stat(p, i, if i!.folder then 2 else 1, i!.size, second)
+        1 ->
+            if i == none
+                return -2
+            if i!.folder
+                return -5
+            if path.lower() in _open_files
+                return -32
+            storage.remove(path)
+        2 ->
+            if i != none or path == "/"
+                return -183
+            if not storage.is_folder(storage.parent(path))
+                return -3
+            storage.create_folder(path)
+        3 ->
+            if i == none
+                return -2
+            if not i!.folder
+                return -267
+            if not storage.list(path).is_empty()
+                return -145
+            storage.remove(path)
+        4, 5 ->
+            let to = from_windows(p.wide_at(second), p.folder)
+            if i == none
+                return -2
+            if not storage.is_folder(storage.parent(to))
+                return -3
+            if op == 4 and path.lower() in _open_files
+                return -32
+            if storage.exists(to) and to.lower() != path.lower()
+                if flag == 0
+                    return if op == 4 then -183 else -80
+                if to.lower() in _open_files
+                    return -32
+                if op == 4
+                    storage.remove(to)
+            if op == 4
+                storage.move(path, to)
+            else
+                storage.copy(path, to)
+        else -> pass
+    return 1
+let _listing: {int: (text, [storage.Item])} = {}
+func _matches(name: text, pattern: text) -> bool
+    if pattern in ["*", "*.*", ""]
+        return true
+    # * and ? as Windows understands them
+    let n = name.lower().chars()
+    let k = pattern.lower().chars()
+    var i = 0
+    var j = 0
+    var star = -1
+    var mark = 0
+    while i < n.length()
+        if j < k.length() and (k[j] == "?" or k[j] == n[i])
+            i += 1
+            j += 1
+        else if j < k.length() and k[j] == "*"
+            star = j
+            mark = i
+            j += 1
+        else if star >= 0
+            j = star + 1
+            mark += 1
+            i = mark
+        else
+            return false
+    while j < k.length() and (k[j] == "*" or (k[j] == "." and j == k.length() - 2 and k[j + 1] == "*"))
+        j += 1
+    return j == k.length()
+func _find(p: Process, t: Thread, pattern: text, index: int, into: int) -> int
+    let full = from_windows(pattern, p.folder)
+    let folder = storage.parent(full)
+    let mask = storage.name_of(full)
+    if index == 0
+        if not storage.is_folder(folder)
+            return -3
+        let all = storage.list(folder).filter(i -> _matches(i.name, mask))
+        let dots = if ("*" in mask) and folder != "/" then [storage.Item(".", folder, true, 0, 0), storage.Item("..", folder, true, 0, 0)] else []
+        _listing[t.id] = (pattern, dots + all)
+    if t.id not in _listing or _listing[t.id].0 != pattern
+        # another search was made in between
+        _listing[t.id] = (pattern, storage.list(folder).filter(i -> _matches(i.name, mask)))
+    let items = _listing[t.id].1
+    if index >= items.length()
+        return -18
+    let i = items[index]
+    let b = zero_bytes(24 + 520)
+    b.set_number(0, if i.folder then 0x10 else 0x20, 8)
+    b.set_number(8, _file_time(if i.changed == 0 then 1735689600 else i.changed), 8)
+    b.set_number(16, i.size, 8)
+    let w = wide_bytes(i.name)
+    b.copy_from(24, w, 0, min(w.length(), 518))
+    p.write(into, b)
+    return 1
+func _console(p: Process, t: Thread, op: int, x: int, y: int)
+    if op == 0 or op == 1
+        let o = p.thing(x, t)
+        if o == none or o!.kind not in ["input", "output"]
+            _finish(t, -6)
+            return
+        if op == 1
+            o!.value = y & 0xffff | 0x10000
+            _finish(t, 1)
+        else
+            _finish(t, if o!.value != 0 then o!.value & 0xffff else if o!.kind == "input" then 0x1F7 else 7)
+        return
+    if op == 9
+        _finish(t, -5)
+        return
+    if p.console == none
+        _finish(t, -6)
+        return
+    let c = p.console!
+    match op
+        2 ->
+            c.title = p.wide_at(x)
+            c.changed = true
+        3 ->
+            p.put(x, c.width)
+            p.put(x + 8, 30)
+            p.put(x + 16, _plain_length(c.lines[-1]))
+            p.put(x + 24, c.lines.length() - 1)
+        4 ->
+            t.wait(() -> _read_key(p, x))
+            return
+        5 ->
+            _finish(t, c.keys.length())
+            if not c.raw
+                c.raw = true
+            return
+        6 -> c.clear()
+        else -> pass
+    _finish(t, 1)
+func _plain_length(l: text) -> int
+    var n = 0
+    var inside = false
+    for c in l.chars()
+        if c == "\e"
+            inside = true
+        else if inside
+            if c.is_letter()
+                inside = false
+        else
+            n += 1
+    return n
+func _load_library(p: Process, t: Thread, name0: text, into: int)
+    var name = storage.name_of(name0.replace("\\", "/"))
+    if "." not in name
+        name += ".dll"
+    let old = p.modules.find_where(m -> m.name == name)
+    if old != none
+        p.put(into, old!.base)
+        _finish(t, 1)
+        return
+    if name in _system or name.starts_with("api-ms-") or name.starts_with("ext-ms-")
+        p.put(into, p.helper)
+        _finish(t, 1)
+        return
+    let fresh: [Module] = []
+    try
+        for f in [from_windows(name0, p.folder), storage.join(storage.parent(p.path), name)]
+            if storage.exists(f) and not storage.is_folder(f)
+                let m = p.load(f, image.read(f, name, storage.read(f)), fresh)
+                p.put(into, m.base)
+                for (i, k) in fresh.take(30).indexed()
+                    p.put(into + 8 + i * 8, k.base)
+                _finish(t, fresh.length() + 1)
+                return
+    catch e
+        say "program {p.name}: {e.message}"
+        _finish(t, -193)
+        return
+    _finish(t, -126)
+func _process(p: Process, t: Thread, at: int)
+    func a(i: int) -> int = p.get(at + i * 8)
+    if a(8) == 0x80000000 # open something as a double click does
+        let what = p.wide_at(a(0))
+        let f = from_windows(what, p.folder)
+        _finish(t, if "://" in what or storage.exists(f) then 1 else -2)
+        if "://" in what or (storage.exists(f) and storage.ending(f) != ".exe")
+            for o in open_document
+                o(if "://" in what then what else f)
+        else if storage.exists(f)
+            start(f, command_line([to_windows(f)]) + " " + p.wide_at(a(1)), p.console, p.folder)
+        return
+    if a(0) == 0 and a(1) == 0
+        let k = list.find_where(k -> k.id == a(2) & 0xffffffff)
+        _finish(t, if k == none then -87 else p.hold(k!.self!))
+        return
+    let line = if a(1) != 0 then _long_wide(p, a(1)) else command_line([p.wide_at(a(0))])
+    let name = if a(0) != 0 then p.wide_at(a(0)) else _first_word(line)
+    let f = find_program(name, p.folder)
+    if f == none
+        _finish(t, -2)
+        return
+    try
+        let streams = [p.thing(h, t) or Thing("nothing") for h in [a(5), a(6), a(7)]]
+        let k = start(f!, line, p.console, if a(3) != 0 then from_windows(p.wide_at(a(3)), p.folder) else p.folder, streams)
+        p.put(a(4), p.hold(k.self!))
+        p.put(a(4) + 8, p.hold(k.threads[0].self!))
+        p.put(a(4) + 16, k.id)
+        p.put(a(4) + 24, k.threads[0].id)
+        _finish(t, 1)
+    catch e
+        say "program {name}: {e.message}"
+        _finish(t, -193)
+func _long_wide(p: Process, at: int) -> text
+    var out = ""
+    var from = at
+    while true
+        let t = p.space.wide_text(from)
+        out += t
+        let n = wide(t).length()
+        if n < 1024
+            return out
+        from += n * 2

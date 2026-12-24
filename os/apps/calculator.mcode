@@ -1,0 +1,186 @@
+## A calculator that understands whole formulas
+use math
+use canvas
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+
+## Calculates a formula such as "2 + 3 * (4 - 1) ^ 2".
+type Formula(source: text)
+    at = 0
+    func _skip()
+        while my.at < my.source.length() and my.source[my.at] == " "
+            my.at += 1
+    func _next() -> text
+        me._skip()
+        return if my.at < my.source.length() then my.source[my.at] else ""
+    func _take(c: text) -> bool
+        if me._next() == c
+            my.at += 1
+            return true
+        return false
+    func value() -> float
+        let v = me._sum()
+        if me._next() != ""
+            fail "'{me._next()}' is not expected here"
+        return v
+    func _sum() -> float
+        var v = me._product()
+        while true
+            if me._take("+")
+                v += me._product()
+            else if me._take("-") or me._take("−")
+                v -= me._product()
+            else
+                return v
+    func _product() -> float
+        var v = me._power()
+        while true
+            if me._take("*") or me._take("×")
+                v = v * me._power()
+            else if me._take("/") or me._take("÷")
+                let d = me._power()
+                if d == 0
+                    fail "Division by zero"
+                v = v / d
+            else if me._take("%")
+                v = v / 100
+            else if me._next() == "(" or me._next() in ["π", "√"]
+                v = v * me._power()
+            else
+                return v
+    func _power() -> float
+        let v = me._unary()
+        return if me._take("^") then v ** me._power() else v
+    func _unary() -> float
+        if me._take("-") or me._take("−")
+            return -me._power()
+        if me._take("+")
+            return me._power()
+        if me._take("√")
+            return math.sqrt(me._unary())
+        if me._take("(")
+            let v = me._sum()
+            me._take(")")
+            return v
+        if me._take("π")
+            return math.pi
+        let from = my.at
+        while my.at < my.source.length() and (my.source[my.at].is_digit() or my.source[my.at] == ".")
+            my.at += 1
+        if my.at > from
+            return my.source.slice(from, my.at).to_float() or 0.0
+        while my.at < my.source.length() and my.source[my.at].is_letter()
+            my.at += 1
+        let name = my.source.slice(from, my.at).lower()
+        if name == "pi"
+            return math.pi
+        if name == ""
+            fail(if me._next() == "" then "The formula is not finished" else "'{me._next()}' is not expected here")
+        let x = me._unary()
+        return match name
+            "sin" -> math.sin(x)
+            "cos" -> math.cos(x)
+            "tan" -> math.tan(x)
+            "sqrt" -> math.sqrt(x)
+            "ln" -> math.log(x)
+            "log" -> math.log10(x)
+            "abs" -> abs(x)
+            else -> fail "'{name}' is not known"
+
+func calculate(t: text) -> text
+    let v = Formula(t).value()
+    if v == floor(v) and abs(v) < 1000000000000000.0
+        return "{int(v)}"
+    let s = "{v:.10}"
+    return if abs(v) >= 1000000000000000.0 or (abs(v) < 0.000001 and v != 0) then "{v}" else (if "." in s then _trim(s) else s)
+func _trim(s: text) -> text
+    var n = s.length()
+    while s[n - 1] == "0"
+        n -= 1
+    return s.take(if s[n - 1] == "." then n - 1 else n)
+
+type Calculator
+    line = ""
+    result = ""
+    fresh = false # the next digit starts a new formula
+    history: [(text, text)] = []
+    func title() -> text = "Calculator"
+    func tile() -> text = "calculator"
+    func tick() -> bool = false
+    func closing() -> bool = true
+    func press(k: text)
+        match k
+            "C" ->
+                my.line = ""
+                my.result = ""
+            "⌫" -> my.line = if my.fresh then "" else my.line.take(my.line.length() - 1)
+            "=" ->
+                if my.line.trim() != ""
+                    try
+                        let r = calculate(my.line)
+                        my.history.add((my.line, r))
+                        if my.history.length() > 5
+                            my.history.remove_at(0)
+                        my.line = r
+                        my.result = ""
+                        my.fresh = true
+                        return
+                    catch e
+                        my.result = e.message
+                return
+            else ->
+                if my.fresh and (k.is_digit() or k == "." or k in ["√", "π", "("])
+                    my.line = ""
+                my.line += k
+        my.fresh = false
+        try
+            my.result = if my.line == "" or my.line.is_number() then "" else calculate(my.line)
+        catch e
+            my.result = ""
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if u.key != none
+            let k = u.key!
+            let c = if k.letter in ["*", "/", "-"] then {"*": "×", "/": "÷", "-": "−"}[k.letter] else k.letter
+            if c != "" and c != " " and c != "="
+                me.press(c)
+                u.take_key()
+            else if k.name == "enter" or k.letter == "="
+                me.press("=")
+                u.take_key()
+            else if k.name == "backspace"
+                me.press("⌫")
+            else if k.name == "esc" or k.name == "delete"
+                me.press("C")
+            else if k.combo() == "ctrl+c"
+                ui.clipboard.value = my.line
+        u.c.fill(0, 0, u.width, 128, t.panel)
+        var y = 10
+        for (a, b) in my.history.slice(max(0, my.history.length() - 2))
+            u.text("{a} = {b}", 16, y, 12.5, t.faint, none, "right", u.width - 32)
+            y += 19
+        let size = if theme.font.width(my.line, 34.0) > u.width - 32 then 20.0 else 34.0
+        u.text(if my.line == "" then "0" else my.line, 16, 50 + round((34 - size) / 2), size, t.text, theme.font, "right", u.width - 32)
+        u.text(my.result, 16, 98, 15.0, t.accent, none, "right", u.width - 32)
+        let keys = ["C", "(", ")", "⌫", "√", "π", "^", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "0", ".", "%", "="]
+        let w = (u.width - 32 - 3 * 8) // 4
+        let h = (u.height - 128 - 28 - 5 * 8) // 6
+        for i in 0..<keys.length()
+            let k = keys[i]
+            let x = 16 + i % 4 * (w + 8)
+            let ky = 142 + i // 4 * (h + 8)
+            let hit = u.area("key {k}", x, ky, w, h)
+            let on = u.over(x, ky, w, h)
+            let color = if k == "=" then t.accent else if k.is_digit() or k == "." then t.raised else canvas.mix(t.raised, t.panel, 0.6)
+            u.c.round(x, ky, w, h, 9.0, if on then canvas.mix(color, t.text, if u.pressed == "key {k}" then 0.22 else 0.1) else color)
+            if k == "⌫"
+                u.icon("x", x + (w - 16) // 2, ky + (h - 16) // 2, 16, t.soft)
+            else
+                u.text(k, x, ky + (h - 23) // 2, 18.0, if k == "=" then t.on_accent else if k.is_digit() or k == "." then t.text else t.accent, none, "center", w)
+            if hit
+                me.press(k)
+func open()
+    let w = shell.open(Calculator(), 320, 480)
+    w.least_width = 260
+    w.least_height = 400

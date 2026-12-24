@@ -132,6 +132,10 @@ type Checker struct {
 	userPos map[string]Pos
 	// minst maps type+method to the instance used by helpers and vtables.
 	minst map[string]*Inst
+	// Embeds lists the files that become part of the program.
+	Embeds []string
+	// Windows is set when the program is made for Windows (or without a system).
+	Windows bool
 }
 
 type needItem struct {

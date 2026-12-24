@@ -1,0 +1,785 @@
+## Reading the web: tabs, search, bookmarks and downloads
+use canvas
+use image
+use hardware
+use json
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../net/net"
+use "../net/web"
+use "../net/html"
+use "../net/layout"
+use "../system/storage"
+
+let _home = "mcode:home"
+let _search = "https://html.duckduckgo.com/html/?q="
+type Mark(name: text, address: text)
+type Memory
+    marks: [Mark] = [Mark("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"), Mark("Hacker News", "https://news.ycombinator.com/"), Mark("Persian Wikipedia", "https://fa.wikipedia.org/"), Mark("Project Gutenberg", "https://www.gutenberg.org/"), Mark("Lite News", "https://lite.cnn.com/"), Mark("Example", "https://example.com/")]
+let memory = Memory()
+let _file = "/System/browser.json"
+let _loaded = [false]
+func _load_marks()
+    if _loaded[0]
+        return
+    _loaded[0] = true
+    try
+        if storage.exists(_file)
+            let m: Memory = json.parse(storage.read_text(_file))
+            memory.marks = m.marks
+    catch e
+        say "browser: {e.message}"
+func _save_marks()
+    try
+        storage.write_text(_file, json.write(memory))
+    catch e
+        shell.toast("Not saved", e.message, "alert")
+
+# ------------------------------------------------ pictures of all tabs
+type _Shot
+    picture: canvas.Canvas? = none
+    width = 0
+    height = 0
+    done = false
+let _pictures: {text: _Shot} = {}
+
+type Stop_(address: text, scroll: int)
+type Tab
+    address: text = _home
+    written: text = "" # what stands in the address field
+    title: text = "New tab"
+    page: layout.Page? = none
+    root: html.Node? = none
+    plain: text? = none
+    single: text = "" # a page that is only a picture
+    warning = ""
+    cipher = ""
+    problem = ""
+    loading: web.Fetch? = none
+    back: [Stop_] = []
+    ahead: [Stop_] = []
+    whole = false # show menus and side parts too
+    made_for = 0 # the width of the layout
+    zoom = 1.0
+    values: {text: text} = {}
+    wanted: [text] = [] # pictures to load
+    active: [(text, web.Fetch)] = []
+    stale = false # the layout should be made again
+    made_at = 0
+    anchor = ""
+    scroll_to = -1
+    found: [int] = []
+    id: int
+    func base() -> web.Address? = web.parse(my.address)
+    func key(name: text) -> text = "{my.id} {name}"
+    func stop()
+        if my.loading != none
+            my.loading!.stop()
+            my.loading = none
+        for (_, f) in my.active
+            f.stop()
+        my.active = []
+        my.wanted = []
+    ## Opens an address. keep: do not change the history.
+    func go(address: text, form: text? = none, keep: bool = false, unsafe: bool = false)
+        if address.starts_with("javascript:") or address.starts_with("mailto:")
+            shell.toast("Not possible", "This link needs a program that Mcode OS does not have.", "info")
+            return
+        if address.starts_with("file:")
+            me.stop()
+            if not keep and (my.address != _home or my.page != none)
+                my.back.add(Stop_(my.address, my.place))
+            me._clear()
+            let path = address.drop(5)
+            my.address = address
+            my.written = address
+            my.title = storage.name_of(path)
+            try
+                let t = storage.read_text(path)
+                if storage.ending(path) in [".html", ".htm"]
+                    my.root = html.parse(t)
+                else
+                    my.plain = t
+                my.made_for = 0
+                me.make(900)
+                my.made_for = 0
+            catch e
+                my.problem = e.message
+            return
+        let f = if address == _home then none else web.fetch(address, form)
+        if address != _home and f == none
+            my.problem = "This is not an address: {address}"
+            my.page = none
+            return
+        me.stop()
+        if not keep and my.address != "" and (my.address != _home or not my.back.is_empty() or my.page != none or address != _home)
+            my.back.add(Stop_(my.address, my.place))
+            my.ahead = []
+        my.anchor = if "#" in address then address.after("#") else ""
+        if address == _home
+            me._clear()
+            my.address = _home
+            my.written = ""
+            my.title = "New tab"
+            return
+        f!.allow_unsafe = unsafe
+        my.loading = f
+        my.written = f!.address.full()
+        my.problem = ""
+    place = 0
+    func _clear()
+        my.page = none
+        my.root = none
+        my.plain = none
+        my.single = ""
+        my.problem = ""
+        my.warning = ""
+        my.cipher = ""
+        my.values = {}
+        my.found = []
+    func tick(width: int) -> bool
+        var changed = false
+        if my.loading != none
+            let f = my.loading!
+            let before = f.step
+            try
+                f.tick()
+            catch e
+                f.problem = "The answer makes no sense: {e.message}"
+                f.done = true
+            if f.done
+                my.loading = none
+                me._arrived(f, width)
+                return true
+            if hardware.ticks() % 200 < 20 or f.step != before
+                changed = true
+        # up to four pictures at the same time
+        while my.active.length() < 4 and not my.wanted.is_empty()
+            let s = my.wanted.remove_at(0)
+            if s in _pictures
+                continue
+            _pictures[s] = _Shot()
+            let f = web.fetch(s)
+            if f != none
+                f!.allow_unsafe = my.warning != ""
+                my.active.add((s, f!))
+        for (s, f) in my.active.copy()
+            try
+                f.tick()
+            catch e
+                f.done = true
+                f.problem = e.message
+            if f.done
+                my.active.remove_if(a -> a.0 == s)
+                let k = _pictures[s]
+                k.done = true
+                if f.problem == "" and f.status < 400
+                    try
+                        let i = image.decode(f.body)
+                        k.picture = canvas.from_rgba(i.width, i.height, i.pixels)
+                        k.width = i.width
+                        k.height = i.height
+                    catch e
+                        pass
+                # the page is only laid out again when the size of the picture was not known
+                let b = me.base()
+                if my.page != none and b != none and my.page!.unsure.to_list().any(u -> web.join(b!, u) == s)
+                    my.stale = true
+                changed = true
+                break # one picture per step keeps the mouse smooth
+        if my.stale and my.page != none and (hardware.ticks() - my.made_at > 900 or (my.active.is_empty() and my.wanted.is_empty()))
+            me.make(width)
+            changed = true
+        return changed
+    func _arrived(f: web.Fetch, width: int)
+        if f.problem == "stopped"
+            my.written = if my.address == _home then "" else my.address
+            return
+        me._clear()
+        my.address = f.address.full()
+        my.written = my.address
+        my.title = f.address.host
+        my.warning = f.warning
+        my.cipher = f.cipher_name
+        my.scroll_to = 0
+        if f.problem != ""
+            my.problem = f.problem
+            return
+        let kind = f.kind()
+        if "attachment" in (f.headers.get("content-disposition") or "") or not (kind.starts_with("text/") or kind.starts_with("image/") or "html" in kind or "json" in kind or "xml" in kind)
+            me._download(f)
+            return
+        if kind.starts_with("image/")
+            my.single = my.address
+            try
+                let i = image.decode(f.body)
+                let k = _Shot(canvas.from_rgba(i.width, i.height, i.pixels), i.width, i.height, true)
+                _pictures[my.address] = k
+                my.root = html.parse("<img src=\"{my.address}\">")
+            catch e
+                my.problem = "This picture cannot be shown: {e.message}"
+                return
+        else if "html" in kind
+            let began = hardware.ticks()
+            my.root = html.parse(f.to_text())
+            say "browser: {my.address} {f.status}, {f.body.length()} bytes, read in {hardware.ticks() - began} ms"
+        else
+            my.plain = f.to_text()
+        me.make(width)
+        if my.page!.title != ""
+            my.title = my.page!.title
+        if my.anchor != "" and my.anchor in my.page!.anchors
+            my.scroll_to = max(0, my.page!.anchors[my.anchor] - 10)
+    func _download(f: web.Fetch)
+        let d = f.headers.get("content-disposition") or ""
+        var name = if "filename=" in d then d.after("filename=").before(";").replace("\"", "") else storage.name_of(f.address.path.before("?"))
+        name = name.chars().filter(c -> c not in "/\\:*?\"<>|" and c.code() >= 32).join("")
+        if name == ""
+            name = "download"
+        try
+            if not storage.exists("/Downloads")
+                storage.create_folder("/Downloads")
+            let p = storage.free_name("/Downloads/" + name)
+            storage.write(p, f.body)
+            my.problem = "saved " + p
+            shell.toast("Download finished", "{storage.name_of(p)}, {storage.size_text(f.body.length())}", "download")
+        catch e
+            my.problem = "The file could not be saved: {e.message}"
+    func size_of(source: text) -> (int, int)
+        let b = me.base()
+        if b == none
+            return (0, 0)
+        let s = web.join(b!, source)
+        if s in _pictures
+            return (_pictures[s].width, _pictures[s].height)
+        if s.starts_with("http") and not s.before("?").lower().ends_with(".svg") and my.wanted.length() < 150 and s not in my.wanted
+            my.wanted.add(s)
+        return (0, 0)
+    func make(width: int)
+        my.stale = false
+        my.made_for = width
+        let began = hardware.ticks()
+        if my.plain != none
+            my.page = layout.plain(my.plain!, width, my.zoom)
+        else if my.root != none
+            my.page = layout.make(my.root!, my.whole, width, my.zoom, s -> me.size_of(s))
+        my.made_at = hardware.ticks()
+        if my.made_at - began > 300
+            say "browser: layout in {my.made_at - began} ms"
+
+let _ids = [0]
+func _new_tab() -> Tab
+    _ids[0] = _ids[0] + 1
+    return Tab(id: _ids[0])
+
+type Browser
+    tabs: [Tab] = [_new_tab()]
+    at = 0
+    window: shell.Window? = none
+    width = 0
+    height = 0
+    find: text? = none
+    find_at = 0
+    hover = ""
+    func tab() -> Tab = my.tabs[my.at]
+    func title() -> text = me.tab().title + " - Browser"
+    func tile() -> text = "browser"
+    func closing() -> bool
+        for t in my.tabs
+            t.stop()
+        return true
+    func tick() -> bool
+        var changed = false
+        for (i, t) in my.tabs.indexed()
+            if my.width > 0 and t.tick(my.width) and i == my.at
+                changed = true
+        return changed
+    func open_tab(address: text)
+        my.tabs.add(_new_tab())
+        my.at = my.tabs.length() - 1
+        if address != _home
+            me.tab().go(address)
+    func close_tab(i: int)
+        my.tabs[i].stop()
+        my.tabs.remove_at(i)
+        if my.tabs.is_empty()
+            shell.close(my.window!)
+            my.tabs.add(_new_tab())
+        my.at = clamp(if i < my.at then my.at - 1 else my.at, 0, my.tabs.length() - 1)
+    ## What was written in the address field: an address or words to search for.
+    func enter(t: text)
+        let w = t.trim()
+        if w == ""
+            return
+        let host = w.before("/").before("?")
+        if "://" in w or (" " not in w and (("." in host and not host.ends_with(".")) or host.starts_with("localhost") or ":" in host))
+            me.tab().go(w)
+        else
+            me.tab().go(_search + _encode(w))
+    func back()
+        let t = me.tab()
+        if t.loading != none
+            t.stop()
+            t.written = if t.address == _home then "" else t.address
+        else if not t.back.is_empty()
+            let s = t.back.pop()
+            t.ahead.add(Stop_(t.address, t.place))
+            t.go(s.address, none, true)
+    func forward()
+        let t = me.tab()
+        if not t.ahead.is_empty()
+            let s = t.ahead.pop()
+            t.back.add(Stop_(t.address, t.place))
+            t.go(s.address, none, true)
+    func reload()
+        let t = me.tab()
+        if t.loading != none
+            t.stop()
+        else if t.address != _home
+            t.go(t.address, none, true)
+    func follow(link: text, new: bool)
+        let t = me.tab()
+        if link.starts_with("#")
+            let k = link.drop(1)
+            if t.page != none and (k in t.page!.anchors or k == "" or k == "top")
+                t.scroll_to = if k in t.page!.anchors then max(0, t.page!.anchors[k] - 10) else 0
+            return
+        let b = t.base()
+        if b == none
+            return
+        var to = web.join(b!, link)
+        # the search engine wraps the addresses of its results
+        if "duckduckgo.com/l/?uddg=" in to
+            to = _decode(to.after("uddg=").before("&"))
+        if to.before("#") == t.address.before("#") and "#" in to
+            me.follow("#" + to.after("#"), new)
+            return
+        if new
+            me.open_tab(to)
+        else
+            t.go(to)
+    func submit(form: int, button: layout.Field?)
+        let t = me.tab()
+        let p = t.page!
+        if form < 0 or form >= p.forms.length()
+            return
+        let f = p.forms[form]
+        let parts: [text] = [_encode(a) + "=" + _encode(b) for a, b in f.hidden_ if a != ""]
+        for (i, k) in p.fields.indexed()
+            if k.form == form and k.name != "" and k.kind != "button"
+                let v = t.values.get("{i}") or (if k.kind == "check" then k.hint else k.value)
+                if k.kind != "check"
+                    parts.add(_encode(k.name) + "=" + _encode(v))
+                else if v == "on"
+                    parts.add(_encode(k.name) + "=" + _encode(k.value))
+        if button != none and button!.name != ""
+            parts.add(_encode(button!.name) + "=" + _encode(button!.value))
+        let b = t.base()!
+        let to = if f.action == "" then t.address.before("#") else web.join(b, f.action)
+        if f.post
+            t.go(to, parts.join("&"))
+        else
+            t.go(to.before("?") + "?" + parts.join("&"))
+    func search_page(step: int)
+        let t = me.tab()
+        if t.page == none or my.find == none or my.find! == ""
+            t.found = []
+            return
+        let w = my.find!.lower()
+        t.found = [i for i, k in t.page!.texts.indexed() if w.words().any(x -> x in k.value.lower())]
+        if not t.found.is_empty()
+            my.find_at = (my.find_at + step + t.found.length()) % t.found.length()
+            t.scroll_to = max(0, t.page!.texts[t.found[my.find_at]].y - my.height // 3)
+
+    func draw(u: ui.Ui)
+        let c = theme.now
+        my.width = u.width
+        var top = 84
+        my.height = u.height - top
+        me._keys(u)
+        let t = me.tab()
+        u.c.fill(0, 0, u.width, u.height, c.window)
+        # the content lies under the tools: the mouse may only use what it sees
+        let old = u.c.clip(0, top, u.width, u.height - top)
+        let hidden_ = u.covered
+        if u.y < top
+            u.covered = true
+        my.hover = ""
+        if t.problem != ""
+            me._problem(u, t, top)
+        else if t.page != none
+            me._page(u, t, top)
+        else if t.address == _home
+            me._start(u, top)
+        u.covered = hidden_
+        u.c.unclip(old)
+        me._tools(u, t)
+        if my.find != none
+            me._find(u, t)
+        if my.hover != "" and my.hover.length() < 2000
+            let s = theme.font.shorten(my.hover, 12.0, u.width * 0.7)
+            let w = round(theme.font.width(s, 12.0)) + 20
+            u.c.round(6, u.height - 30, w, 24, 6.0, c.panel)
+            u.c.outline(6, u.height - 30, w, 24, 6.0, c.line)
+            u.text(s, 16, u.height - 26, 12.0, c.soft)
+    func _keys(u: ui.Ui)
+        if u.shortcut("ctrl+t")
+            me.open_tab(_home)
+            u.focus_field("address", 0)
+        if u.shortcut("ctrl+w")
+            me.close_tab(my.at)
+        if u.shortcut("ctrl+tab")
+            my.at = (my.at + 1) % my.tabs.length()
+        if u.shortcut("ctrl+l") or u.shortcut("f6")
+            u.focus_field("address", me.tab().written.length())
+        if u.shortcut("ctrl+r") or u.shortcut("f5")
+            me.reload()
+        if u.shortcut("alt+left")
+            me.back()
+        if u.shortcut("alt+right")
+            me.forward()
+        if u.shortcut("ctrl+d")
+            me._mark()
+        if u.shortcut("ctrl+f")
+            my.find = my.find or ""
+            u.focus_field("find", my.find!.length())
+        let t = me.tab()
+        if u.shortcut("ctrl+=") or u.shortcut("ctrl+pad +")
+            me._zoom(t, t.zoom * 1.1)
+        if u.shortcut("ctrl+-") or u.shortcut("ctrl+pad -")
+            me._zoom(t, t.zoom / 1.1)
+        if u.shortcut("ctrl+0")
+            me._zoom(t, 1.0)
+        if u.key != none and u.key!.name == "esc"
+            if my.find != none
+                my.find = none
+                t.found = []
+                u.take_key()
+            else if t.loading != none
+                t.stop()
+        # keys that move the page
+        if u.focus == "" and u.key != none and t.page != none
+            let s = u.scrolls.get(t.key("page"))
+            if s != none
+                let d = match u.key!.name
+                    "down" -> 60
+                    "up" -> -60
+                    "page down", "space" -> my.height - 60
+                    "page up" -> 60 - my.height
+                    "home" -> -10000000
+                    "end" -> 10000000
+                    else -> 0
+                if d != 0
+                    t.scroll_to = max(0, s!.at + d)
+                    u.take_key()
+    func _zoom(t: Tab, z: float)
+        t.zoom = clamp(z, 0.6, 2.5)
+        if t.page != none
+            t.make(my.width)
+    func _mark()
+        let t = me.tab()
+        if t.address == _home
+            return
+        if memory.marks.any(m -> m.address == t.address)
+            memory.marks.remove_if(m -> m.address == t.address)
+        else
+            memory.marks.add(Mark(t.title, t.address))
+            shell.toast("Bookmark added", t.title, "star")
+        _save_marks()
+    func _tools(u: ui.Ui, t: Tab)
+        let c = theme.now
+        u.c.fill(0, 0, u.width, 84, c.panel)
+        u.c.fill(0, 83, u.width, 1, c.line)
+        # tabs
+        let w = min(210, (u.width - 54) // my.tabs.length())
+        var gone = -1
+        for (i, k) in my.tabs.indexed()
+            let x = 8 + i * w
+            let on = i == my.at
+            if on
+                u.c.round(x, 6, w - 4, 30, 8.0, c.window)
+            else if u.over(x, 6, w - 4, 30)
+                u.c.round(x, 6, w - 4, 30, 8.0, c.hover)
+            u.icon(if k.loading != none then "refresh-cw" else "globe", x + 9, 14, 14, if on then c.accent else c.soft)
+            u.text(k.title, x + 29, 13, 12.5, if on then c.text else c.soft, none, "left", w - 58)
+            if w > 70 and u.tool("x", x + w - 29, 10, 22)
+                gone = i
+            else if u.area("tab {k.id}", x, 6, w - 28, 30)
+                my.at = i
+                u.focus = ""
+        if u.tool("plus", 10 + my.tabs.length() * w, 8, 26)
+            me.open_tab(_home)
+            u.focus_field("address", 0)
+        if gone >= 0
+            me.close_tab(gone)
+            return
+        # the address and its buttons
+        let y = 44
+        if u.tool("arrow-left", 8, y, 32, false, not t.back.is_empty() or t.loading != none)
+            me.back()
+        if u.tool("arrow-right", 42, y, 32, false, not t.ahead.is_empty())
+            me.forward()
+        if u.tool(if t.loading != none then "x" else "rotate-ccw", 76, y, 32, false, t.loading != none or t.address != _home)
+            me.reload()
+        if u.tool("house", 110, y, 32)
+            t.go(_home)
+        let right = u.width - 112
+        let safe = t.address.starts_with("https:") and t.warning == "" and t.problem == ""
+        t.written = u.field("address", t.written, 148, y, right - 148, "Search the web or type an address", false, 32, if t.address == _home then "search" else if safe then "lock" else "alert")
+        if u.submitted == "address"
+            u.focus = ""
+            me.enter(t.written)
+        if t.loading != none
+            let f = t.loading!
+            let part = if f.size > 0 then f.received() / f.size else if f.step == "Loading" then 0.7 else if f.step.starts_with("Waiting") then 0.45 else if f.step == "Connecting" then 0.25 else 0.1
+            u.c.fill(0, 81, round(u.width * clamp(part, 0.05, 1.0)), 2, c.accent)
+        let marked = memory.marks.any(m -> m.address == t.address)
+        if u.tool("star", right + 6, y, 32, marked, t.address != _home)
+            me._mark()
+        if u.tool("panels-top-left", right + 40, y, 32, t.whole, t.root != none)
+            t.whole = not t.whole
+            t.make(my.width)
+        if u.tool("list", right + 74, y, 32)
+            me._menu(u, t)
+    func _menu(u: ui.Ui, t: Tab)
+        let w = my.window!
+        shell.menu(w.x + u.width - 250, w.y + 38 + 80, [
+            shell.MenuItem("New tab", () -> me.open_tab(_home), "plus", "Ctrl+T"),
+            shell.MenuItem("Find on this page", () -> me._start_find(u), "search", "Ctrl+F", t.page != none),
+            shell.MenuItem("Larger", () -> me._zoom(t, t.zoom * 1.15), "zoom-in", "Ctrl +"),
+            shell.MenuItem("Smaller", () -> me._zoom(t, t.zoom / 1.15), "zoom-out", "Ctrl -"),
+            shell.MenuItem("-", shell.none_),
+            shell.MenuItem("Copy the text", () -> me._copy(t), "copy", "", t.page != none),
+            shell.MenuItem("Copy the address", () -> _set_clipboard(t.address), "clipboard", "", t.address != _home),
+            shell.MenuItem("About this connection", () -> me._about(t), "lock", "", t.address != _home)])
+    func _start_find(u: ui.Ui)
+        my.find = my.find or ""
+        u.focus_field("find", 0)
+    func _copy(t: Tab)
+        let out: [text] = []
+        var y = -1
+        for k in t.page!.texts
+            if y >= 0 and abs(k.y - y) > 8
+                out.add("\n")
+            else if y >= 0
+                out.add(" ")
+            y = k.y
+            out.add(k.value)
+        ui.clipboard.value = out.join("")
+        shell.toast("Copied", "The text of the page is ready to paste.", "copy")
+    func _about(t: Tab)
+        if t.warning != ""
+            shell.tell("This connection is not safe", "{t.address}\n\nThe reason: {t.warning}.\nDo not write passwords on this page.", "alert")
+        else
+            shell.tell("This connection is safe", "{t.address}\n\nThe site has proved who it is, and nobody can read or change what is sent.\n{t.cipher}", "lock")
+    func _find(u: ui.Ui, t: Tab)
+        let c = theme.now
+        let x = u.width - 356
+        u.c.shadow(x, 92, 340, 48, 10, 14, canvas.alpha(c.shadow, 90))
+        u.c.round(x, 90, 340, 48, 10.0, c.panel)
+        u.c.outline(x, 90, 340, 48, 10.0, c.line)
+        let old = my.find!
+        my.find = u.field("find", old, x + 8, 98, 176, "Find on this page", false, 32)
+        if my.find! != old
+            my.find_at = 0
+            me.search_page(0)
+        if u.submitted == "find"
+            me.search_page(1)
+        u.text(if my.find! == "" then "" else if t.found.is_empty() then "none" else "{my.find_at + 1}/{t.found.length()}", x + 188, 106, 12.0, c.soft, none, "center", 52)
+        if u.tool("chevron-up", x + 240, 98, 30)
+            me.search_page(-1)
+        if u.tool("chevron-down", x + 270, 98, 30)
+            me.search_page(1)
+        if u.tool("x", x + 302, 98, 30)
+            my.find = none
+            t.found = []
+    ## The first page of a new tab.
+    func _start(u: ui.Ui, top: int)
+        let c = theme.now
+        let m = u.width // 2
+        let y = top + max(20, (u.height - top) // 8)
+        theme.star(u.c, float(m), y + 30.0, 30.0, c.accent)
+        theme.star(u.c, float(m), y + 30.0, 14.0, c.window)
+        u.c.circle(m, y + 30, 5, 0xfff0a830)
+        u.text("Where to?", 0, y + 74, 24.0, 0, theme.bold, "center", u.width)
+        if net.state.is_empty() or not net.state[0].ready
+            u.text(if net.state.is_empty() then "This computer has no network card that Mcode OS knows." else "Waiting for the network...", 0, y + 112, 13.5, c.soft, none, "center", u.width)
+        else
+            u.text("Type an address or a question above. Pages are shown without scripts.", 0, y + 112, 13.5, c.soft, none, "center", u.width)
+        let columns = clamp((u.width - 60) // 190, 1, 4)
+        let left = m - columns * 95 + 5
+        var gone: Mark? = none
+        for (i, k) in memory.marks.indexed()
+            let x = left + i % columns * 190
+            let ty = y + 156 + i // columns * 74
+            let on = u.over(x, ty, 180, 64)
+            u.c.round(x, ty, 180, 64, 10.0, if on then c.hover else c.raised)
+            u.c.outline(x, ty, 180, 64, 10.0, c.line)
+            let host = k.address.after("://").before("/").replace("www.", "")
+            u.c.round(x + 12, ty + 16, 32, 32, 8.0, canvas.mix(theme.accents[i % theme.accents.length()].1, 0xff000000, 0.12))
+            u.text(k.name.take(1).upper(), x + 12, ty + 22, 15.0, 0xffffffff, theme.bold, "center", 32)
+            u.text(k.name, x + 54, ty + 14, 13.5, 0, theme.bold, "left", 116)
+            u.text(host, x + 54, ty + 34, 11.5, c.soft, none, "left", 116)
+            if on and u.tool("x", x + 154, ty + 4, 22)
+                gone = k
+            else if u.area("mark {i}", x, ty, 150, 64)
+                me.tab().go(k.address)
+        if gone != none
+            memory.marks.remove_if(m -> m.address == gone!.address)
+            _save_marks()
+    func _problem(u: ui.Ui, t: Tab, top: int)
+        let c = theme.now
+        let y = top + 70
+        let w = min(560, u.width - 40)
+        let x = (u.width - w) // 2
+        if t.problem.starts_with("saved ")
+            let p = t.problem.drop(6)
+            u.icon("download", x, y, 40, c.accent)
+            u.title("The file is on your computer", x, y + 56)
+            u.paragraph(p, x, y + 92, w, 14.0, c.soft)
+            if u.button("Show the folder", x, y + 136, 150, 36, "main")
+                shell.open_file(storage.parent(p))
+            if u.button("Back", x + 160, y + 136, 90, 36)
+                me.back()
+            return
+        if t.problem == "unsafe"
+            u.icon("alert", x, y, 40, c.danger)
+            u.title("This connection is not safe", x, y + 56)
+            let h = u.paragraph("Somebody could be pretending to be {(t.base() or web.parse("a.b")!).host}, and could read what you write there. The reason: {t.warning}.", x, y + 92, w, 14.0, c.soft)
+            if u.button("Back to safety", x, y + 112 + h, 150, 36, "main")
+                if t.back.is_empty() then t.go(_home) else me.back()
+            if u.button("Open it anyway", x + 160, y + 112 + h, 150, 36)
+                t.go(t.address, none, true, true)
+            return
+        u.icon("wifi-off", x, y, 40, c.faint)
+        u.title("This page cannot be opened", x, y + 56)
+        let h = u.paragraph(t.problem, x, y + 92, w, 14.0, c.soft)
+        if t.address != _home and u.button("Try again", x, y + 112 + h, 120, 36, "main")
+            t.go(t.address, none, true)
+    func _page(u: ui.Ui, t: Tab, top: int)
+        let c = theme.now
+        if t.made_for != u.width
+            t.make(u.width)
+        let p = t.page!
+        let h = u.height - top
+        let id = t.key("page")
+        if t.scroll_to >= 0
+            if id not in u.scrolls
+                u.scrolls[id] = ui.ScrollState()
+            u.scrolls[id].at = t.scroll_to
+            t.scroll_to = -1
+        let at = u.scroll(id, 0, top, u.width, h, p.height)
+        t.place = at
+        let dy = top - at
+        let base = t.base()
+        # which link lies under the mouse?
+        var link = ""
+        for k in p.texts
+            if k.look.link != "" and k.y + dy < u.height and k.y + k.h + dy > top and u.over(k.x - 3, k.y + dy - 2, k.w + 6, k.h + 4)
+                link = k.look.link
+        for k in p.pictures
+            if k.link != "" and u.over(k.x, k.y + dy, k.w, k.h)
+                link = k.link
+        for b in p.boxes
+            if b.y + b.h + dy < top or b.y + dy > u.height
+                continue
+            match b.kind
+                "code" -> u.c.round(b.x, b.y + dy, b.w, b.h, 8.0, c.raised)
+                "quote" -> u.c.round(b.x, b.y + dy, b.w, b.h, 2.0, c.accent)
+                "dot" -> u.c.circle(b.x + 2, b.y + dy + 2, 3, c.soft)
+                else -> u.c.fill(b.x, b.y + dy, b.w, b.h, c.line)
+        for k in p.pictures
+            if k.y + k.h + dy < top or k.y + dy > u.height
+                continue
+            let s = if base == none then k.source else web.join(base!, k.source)
+            let shot = _pictures.get(s)
+            if shot != none and shot!.picture != none
+                u.c.draw_scaled(shot!.picture!, float(k.x), float(k.y + dy), float(k.w), float(k.h))
+            else
+                u.c.outline(k.x, k.y + dy, k.w, k.h, 6.0, c.line)
+                if k.w > 60 and k.h > 20
+                    u.text(if k.name == "" then "picture" else k.name, k.x + 8, k.y + dy + k.h // 2 - 8, 12.0, c.faint, none, "left", k.w - 14)
+        let marked = {i: true for i in t.found}
+        for (i, k) in p.texts.indexed()
+            let y = k.y + dy
+            if y + k.h < top or y > u.height
+                continue
+            let l = k.look
+            if i in marked
+                u.c.round(k.x - 2, y, k.w + 4, k.h, 3.0, if not t.found.is_empty() and t.found[my.find_at % t.found.length()] == i then 0xfff0a830 else 0x70f0a830)
+            u.c.text(layout.font_of(l), k.value, float(k.x), y, l.size, if l.link != "" then c.link else if l.soft then c.soft else c.text)
+            if l.link != "" and l.link == link
+                u.c.fill(k.x, y + round(l.size * 1.28), k.w, 1, c.link)
+        for (i, f) in p.fields.indexed()
+            let y = f.y + dy
+            if y + f.h < top or y > u.height
+                continue
+            let key = "{i}"
+            let fid = t.key("field {i}")
+            match f.kind
+                "button" ->
+                    if u.button(f.value, f.x, y, f.w, f.h, "normal", "", true, fid)
+                        me.submit(f.form, f)
+                        return
+                "check" ->
+                    let on = (t.values.get(key) or f.hint) == "on"
+                    if u.area(fid, f.x, y, 22, 22)
+                        t.values[key] = if on then "off" else "on"
+                    u.c.round(f.x, y + 2, 18, 18, 5.0, if on then c.accent else c.field)
+                    u.c.outline(f.x, y + 2, 18, 18, 5.0, c.line)
+                    if on
+                        u.icon("check", f.x + 2, y + 4, 14, c.on_accent)
+                else ->
+                    t.values[key] = u.field(fid, t.values.get(key) or f.value, f.x, y, f.w, f.hint, f.kind == "secret", f.h)
+                    if u.submitted == fid
+                        me.submit(f.form, none)
+                        return
+        if link != ""
+            u.cursor = "hand"
+            my.hover = if base == none then link else web.join(base!, link)
+            if u.clicked and u.focus != "" and u.pressed == ""
+                u.focus = ""
+            let l = link
+            if u.right
+                shell.menu(my.window!.x + u.x, my.window!.y + 38 + u.y, [shell.MenuItem("Open", () -> me.follow(l, false), "globe"), shell.MenuItem("Open in a new tab", () -> me.follow(l, true), "plus"), shell.MenuItem("Copy the address", () -> _set_clipboard(web.join(me.tab().base()!, l)), "clipboard")])
+        if u.clicked and u.pressed != ""
+            return # a field or a button of the page was used
+        if u.area("content", 0, top, u.width - 14, h)
+            if link != ""
+                me.follow(link, shell.held("ctrl"))
+        else if u.clicked and u.pressed == "content"
+            u.focus = ""
+func _set_clipboard(t: text)
+    ui.clipboard.value = t
+func _encode(t: text) -> text
+    var out = ""
+    for b in bytes(t)
+        if (b >= 48 and b < 58) or (b >= 65 and b < 91) or (b >= 97 and b < 123) or b == 45 or b == 46 or b == 95 or b == 126
+            out += char(b)
+        else if b == 32
+            out += "+"
+        else
+            out += "%{b:02X}"
+    return out
+func _decode(t: text) -> text
+    let out = zero_bytes(0)
+    let s = bytes(t.replace("+", " "))
+    var i = 0
+    while i < s.length()
+        if s[i] == 37 and i + 2 < s.length()
+            out.add(("0x" + text(s.slice(i + 1, i + 3))).to_int() or 63)
+            i += 3
+        else
+            out.add(s[i])
+            i += 1
+    return text(out)
+
+func open(address: text = "")
+    _load_marks()
+    let b = Browser()
+    b.window = shell.open(b, 960, 640)
+    if address != ""
+        b.tab().go(address)
+    else
+        b.window!.ui.focus_field("address", 0)

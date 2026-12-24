@@ -1,0 +1,63 @@
+## The picture behind the windows: a pattern of eight-pointed stars, drawn by the system itself
+use canvas
+use image
+use "theme"
+use "../system/storage"
+
+type Look(name: text, top: int, bottom: int, lines: int, glow: int)
+let looks = [
+    Look("Night", 0xff16304a, 0xff080d18, 0xff3fd0ca, 0xff1f7f8c), Look("Saffron", 0xff4a2436, 0xff150c1c, 0xfff6b84e, 0xffb8502f), Look("Garden", 0xff17443a, 0xff07140f, 0xff9be27a, 0xff2f8f5f),
+    Look("Lapis", 0xff24348c, 0xff0a0d2c, 0xff8fb2ff, 0xff4d5fe0), Look("Dawn", 0xfff3d9c4, 0xff9fc3d8, 0xffffffff, 0xffffe9c9), Look("Paper", 0xffeef1f3, 0xffd5dde3, 0xff9db3bf, 0xffffffff)]
+
+func paint(name: text, width: int, height: int) -> canvas.Canvas
+    let c = canvas.new(width, height, 0xff101820)
+    if name.starts_with("/")
+        try
+            let p = image.decode(storage.read(name))
+            let q = canvas.from_rgba(p.width, p.height, p.pixels)
+            let k = max(width / p.width, height / p.height)
+            c.draw_scaled(q, (width - p.width * k) / 2, (height - p.height * k) / 2, p.width * k, p.height * k)
+            return c
+        catch e
+            say "wallpaper: {e.message}"
+    let l = looks.find_where(x -> x.name == name) or looks[0]
+    c.gradient(0, 0, width, height, 0.0, l.top, l.bottom)
+    # light that comes from the right
+    let gx = width * 0.74
+    let gy = height * 0.40
+    let glow = canvas.new(width // 16, height // 16)
+    for y in 0..<glow.height
+        for x in 0..<glow.width
+            let dx = (x * 16 - gx) / width
+            let dy = (y * 16 - gy) / height
+            let d = 1.0 - (dx * dx * 2.6 + dy * dy * 2.2) * 2.4
+            if d > 0
+                glow.dot(x, y, canvas.alpha(l.glow, round(d * d * 150)))
+    c.draw_scaled(glow, 0, 0, float(width), float(height))
+    # stars whose points touch; the crosses between them appear by themselves
+    let s = 112.0
+    let r = s / 2
+    let columns = int(width / s) + 2
+    let rows = int(height / s) + 2
+    for j in 0..rows
+        for i in 0..columns
+            let x = i * s
+            let y = j * s
+            let dx = (x - gx) / width
+            let dy = (y - gy) / height
+            let near = max(0.0, 1.0 - (dx * dx * 1.7 + dy * dy * 1.7) * 2.6)
+            let a = round(9 + near * near * 92)
+            theme.star(c, x, y, r, canvas.alpha(l.lines, a), 1.3)
+            if near > 0.25
+                theme.star(c, x, y, r * 0.5, canvas.alpha(l.lines, round(near * near * 40)), 1.0)
+                if (i * 7 + j * 5) % 11 == 0
+                    theme.star(c, x, y, r, canvas.alpha(l.lines, round(near * near * 34)))
+    return c
+## A soft copy for everything that looks like glass.
+func soften(c: canvas.Canvas) -> canvas.Canvas
+    let s = canvas.new(c.width // 4, c.height // 4, 0xff000000)
+    s.draw_scaled(c, 0, 0, float(s.width), float(s.height))
+    s.blur(7)
+    let b = canvas.new(c.width, c.height, 0xff000000)
+    b.draw_scaled(s, 0, 0, float(c.width), float(c.height))
+    return b

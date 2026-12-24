@@ -1,0 +1,17 @@
+Welcome to Mcode OS
+===================
+
+This text lives on the disk of this computer, in the folder Documents.
+
+- Win or Ctrl+Esc opens the start menu.
+- Files shows your folders. A right click offers more.
+- The browser reads the web, without scripts.
+- The terminal knows many commands: type help.
+- Simple 64-bit programs for Windows (.exe) run from Files or the terminal.
+  Try Breakout in the folder Programs.
+
+Drivers, files, network, windows and apps are written in the language Mcode.
+Only the lowest layer below them, and the library that Windows programs find,
+are written in C.
+
+The licences of fonts, icons and libraries are in /System/Licences.txt.

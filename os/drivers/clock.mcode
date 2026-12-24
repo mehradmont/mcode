@@ -1,0 +1,34 @@
+## The clock that keeps running while the computer is off
+use hardware
+use time
+
+func _read(register: int) -> int
+    hardware.port_write(0x70, register)
+    return hardware.port_read(0x71)
+
+func _fields() -> [int]
+    while _read(10) & 128 != 0 # it is just changing
+        pass
+    return [_read(r) for r in [0, 2, 4, 7, 8, 9, 50]]
+
+## Reads the clock and starts the library 'time' with it.
+func start()
+    var a = _fields()
+    while true
+        let b = _fields()
+        if a == b
+            break
+        a = b
+    let mode = _read(11)
+    let pm = a[2] & 128 != 0
+    a[2] = a[2] & 127
+    if mode & 4 == 0 # two decimal digits in one byte
+        a = a.map(x -> (x >> 4) * 10 + (x & 15))
+    if mode & 2 == 0 # 12 hours
+        a[2] = a[2] % 12 + (if pm then 12 else 0)
+    let year = (if a[6] >= 19 and a[6] <= 22 then a[6] * 100 else 2000) + a[5]
+    hardware.set_time(time.date(year, clamp(a[4], 1, 12), clamp(a[3], 1, 31), a[2] % 24, a[1] % 60, a[0] % 60).timestamp)
+## The date and time as the FAT file system stores them.
+func for_files() -> int
+    let t = time.now()
+    return ((t.year - 1980) << 9 | t.month << 5 | t.day) << 16 | t.hour << 11 | t.minute << 5 | t.second // 2

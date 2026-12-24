@@ -1,0 +1,143 @@
+## Fast drawing without an operating system: windows, smooth shapes, shadows and text (build with --os)
+
+use persian
+
+# Colors are numbers: 0xAARRGGBB, where AA is the opacity (ff = solid).
+
+extern func _wrap(b: bytes, w: int, h: int) -> ptr = "cv_wrap"
+extern func _clip(c: ptr, x: int, y: int, w: int, h: int) -> int = "cv_clip"
+extern func _origin(c: ptr, x: int, y: int) = "cv_origin"
+extern func _unclip(c: ptr, old: int) = "cv_unclip"
+extern func _fill(c: ptr, x: int, y: int, w: int, h: int, color: int) = "cv_fill"
+extern func _erase(c: ptr, color: int) = "cv_erase"
+extern func _round(c: ptr, x: int, y: int, w: int, h: int, r: float, a: int, b: int, across: bool, border: float) = "cv_round"
+extern func _shadow(c: ptr, x: int, y: int, w: int, h: int, r: int, blur: int, color: int) = "cv_shadow"
+extern func _line(c: ptr, x0: float, y0: float, x1: float, y1: float, t: float, color: int) = "cv_line"
+extern func _stroke(c: ptr, points: [float], t: float, color: int) = "cv_stroke"
+extern func _poly(c: ptr, points: [float], color: int) = "cv_poly"
+extern func _draw(c: ptr, s: ptr, sx: int, sy: int, w: int, h: int, x: int, y: int, alpha: int, solid: bool) = "cv_draw"
+extern func _draw_round(c: ptr, s: ptr, x: int, y: int, r: float) = "cv_draw_round"
+extern func _scale(c: ptr, s: ptr, x: float, y: float, w: float, h: float, alpha: int) = "cv_scale"
+extern func _blur(c: ptr, r: int) = "cv_blur"
+extern func _pixel(c: ptr, x: int, y: int) -> int = "cv_pixel"
+extern func _dot(c: ptr, x: int, y: int, color: int) = "cv_dot"
+extern func _unpack(c: ptr, b: bytes, stride: int, bits: int, red: int, green: int, blue: int, colors: bytes, flip: bool) = "cv_unpack"
+extern func _pack(c: ptr, b: bytes, stride: int, bits: int, flip: bool) = "cv_pack"
+extern func _join(c: ptr, s: ptr, sx: int, sy: int, w: int, h: int, x: int, y: int, how: int, key: int) = "cv_join"
+extern func _swap(b: bytes) = "cv_swap"
+extern func _font(b: bytes) -> ptr = "cv_font"
+extern func _width(f: ptr, t: text, size: float) -> float = "cv_width"
+extern func _text(c: ptr, f: ptr, t: text, x: float, y: int, size: float, color: int) -> float = "cv_text"
+extern func _line_height(f: ptr, size: float) -> float = "cv_line_height"
+extern func _fit(f: ptr, t: text, size: float, width: float) -> int = "cv_fit"
+extern func _other(a: ptr, b: ptr) = "cv_font_other"
+extern func _is_rtl(t: text) -> bool = "cv_is_rtl"
+# Persian and Arabic letters are joined and put in the order in which they are seen
+let _shaped: {text: text} = {}
+func _shape(t: text) -> text
+    if not _is_rtl(t)
+        return t
+    if t not in _shaped
+        if _shaped.length() > 3000
+            _shaped.clear()
+        _shaped[t] = persian.visual(t)
+    return _shaped[t]
+extern func _show(b: bytes, bw: int, bh: int, x: int, y: int, w: int, h: int) = "hw_show"
+
+## A TrueType font.
+type Font
+    _f: ptr
+    func width(value: text, size: float) -> float = _width(my._f, _shape(value), size)
+    func height(size: float) -> int = round(_line_height(my._f, size))
+    ## How many letters of a text fit into a width.
+    func fit(value: text, size: float, width: float) -> int = _fit(my._f, value, size, width)
+    ## The text, shortened with "..." when it is too long.
+    func shorten(value: text, size: float, width: float) -> text
+        if me.width(value, size) <= width
+            return value
+        return value.take(_fit(my._f, value, size, width - _width(my._f, "...", size))) + "..."
+## A font; letters that it does not have come from the other one.
+func load_font(data: bytes, other: Font? = none) -> Font
+    let f = Font(_font(data))
+    if other != none
+        _other(f._f, other!._f)
+    return f
+## Is this text written from right to left?
+func is_rtl(value: text) -> bool = _is_rtl(value) and persian.is_right_to_left(value)
+
+type Canvas
+    width: int
+    height: int
+    ## Four bytes for every pixel: blue, green, red, opacity.
+    pixels: bytes
+    _c: ptr
+    ## Limits all drawing to a part. Returns the old limits for 'unclip'.
+    func clip(x: int, y: int, width: int, height: int) -> int = _clip(my._c, x, y, width, height)
+    func unclip(old: int) = _unclip(my._c, old)
+    ## Moves the point (0, 0): later positions count from here.
+    func origin(x: int, y: int) = _origin(my._c, x, y)
+    func fill(x: int, y: int, width: int, height: int, color: int) = _fill(my._c, x, y, width, height, color)
+    ## Sets every pixel, also the opacity.
+    func erase(color: int = 0) = _erase(my._c, color)
+    func round(x: int, y: int, width: int, height: int, radius: float, color: int) = _round(my._c, x, y, width, height, radius, color, color, false, 0.0)
+    ## The outline of a rounded rectangle.
+    func outline(x: int, y: int, width: int, height: int, radius: float, color: int, thickness: float = 1.0) = _round(my._c, x, y, width, height, radius, color, color, false, thickness)
+    ## From one color to another, downwards or across.
+    func gradient(x: int, y: int, width: int, height: int, radius: float, from: int, to: int, across: bool = false) = _round(my._c, x, y, width, height, radius, from, to, across, 0.0)
+    func shadow(x: int, y: int, width: int, height: int, radius: int, blur: int, color: int) = _shadow(my._c, x, y, width, height, radius, blur, color)
+    func circle(x: int, y: int, radius: int, color: int) = _round(my._c, x - radius, y - radius, radius * 2, radius * 2, float(radius), color, color, false, 0.0)
+    func line(x0: float, y0: float, x1: float, y1: float, thickness: float, color: int) = _line(my._c, x0, y0, x1, y1, thickness, color)
+    ## Joined lines through x, y, x, y ...; 'pen_up' starts a new piece.
+    func stroke(points: [float], thickness: float, color: int) = _stroke(my._c, points, thickness, color)
+    func polygon(points: [float], color: int) = _poly(my._c, points, color)
+    func draw(other: Canvas, x: int, y: int, opacity: int = 255) = _draw(my._c, other._c, 0, 0, other.width, other.height, x, y, opacity, false)
+    ## Copies a part of another canvas without looking at opacity.
+    func copy_part(other: Canvas, from_x: int, from_y: int, width: int, height: int, x: int, y: int) = _draw(my._c, other._c, from_x, from_y, width, height, x, y, 255, true)
+    func draw_part(other: Canvas, from_x: int, from_y: int, width: int, height: int, x: int, y: int, opacity: int = 255) = _draw(my._c, other._c, from_x, from_y, width, height, x, y, opacity, false)
+    ## Copies a whole canvas with round corners.
+    func draw_round(other: Canvas, x: int, y: int, radius: float) = _draw_round(my._c, other._c, x, y, radius)
+    func draw_scaled(other: Canvas, x: float, y: float, width: float, height: float, opacity: int = 255) = _scale(my._c, other._c, x, y, width, height, opacity)
+    func blur(radius: int) = _blur(my._c, radius)
+    func pixel(x: int, y: int) -> int = _pixel(my._c, x, y)
+    func dot(x: int, y: int, color: int) = _dot(my._c, x, y, color)
+    ## Writes text from its top left corner. Returns where it ends.
+    func text(font: Font, value: text, x: float, y: int, size: float, color: int) -> float = _text(my._c, font._f, _shape(value), x, y, size, color)
+    ## Shows a part on the screen (the canvas has the size of the screen).
+    func show(x: int, y: int, width: int, height: int) = _show(my.pixels, my.width, my.height, x, y, width, height)
+    func copy() -> Canvas = from_pixels(my.width, my.height, my.pixels.slice(0))
+    ## Fills the canvas from pixels in another form: 1, 4 or 8 bits with a list of colors, or 16, 24, 32 bits with masks.
+    func unpack(data: bytes, stride: int, bits: int, red: int, green: int, blue: int, colors: bytes, flip: bool) = _unpack(my._c, data, stride, bits, red, green, blue, colors, flip)
+    func pack(into: bytes, stride: int, bits: int, flip: bool) = _pack(my._c, into, stride, bits, flip)
+    ## Joins with what is there: 1 and, 2 or, 3 exclusive or, 4 opposite, 5 all but the color 'key', 6 turn over, 7 by opacity.
+    func join(other: Canvas, from_x: int, from_y: int, width: int, height: int, x: int, y: int, how: int, key: int = 255) = _join(my._c, other._c, from_x, from_y, width, height, x, y, how, key)
+    ## The same picture for the library 'image', and back with 'from_image'.
+    func to_rgba() -> bytes
+        let b = my.pixels.slice(0)
+        _swap(b)
+        return b
+
+func new(width: int, height: int, color: int = 0) -> Canvas
+    let b = zero_bytes(width * height * 4)
+    let c = Canvas(width, height, b, _wrap(b, width, height))
+    if color != 0
+        _erase(c._c, color)
+    return c
+func from_pixels(width: int, height: int, pixels: bytes) -> Canvas = Canvas(width, height, pixels, _wrap(pixels, width, height))
+## Turns red, green, blue, opacity (from the library 'image') into a canvas.
+func from_rgba(width: int, height: int, pixels: bytes) -> Canvas
+    let b = pixels.slice(0)
+    _swap(b)
+    return from_pixels(width, height, b)
+extern func _infinite() -> float = "ma_inf"
+## Put it twice into the points of 'stroke' to lift the pen.
+let pen_up = _infinite() - _infinite()
+## A color with another opacity (0 to 255).
+func alpha(color: int, opacity: int) -> int = (color & 0xffffff) | (clamp(opacity, 0, 255) << 24)
+## A color between two others; part goes from 0.0 to 1.0.
+func mix(a: int, b: int, part: float) -> int
+    var out = 0
+    for s in [0, 8, 16, 24]
+        let x = a >> s & 255
+        let y = b >> s & 255
+        out = out | (clamp(round(x + (y - x) * part), 0, 255) << s)
+    return out

@@ -1,0 +1,122 @@
+## Program files of Windows (PE, 64 bits): reading them and putting them into memory
+use binary
+
+type Section(name: text, at: int, size: int, flags: int)
+type Image
+    name: text # of the file, in small letters
+    path: text
+    base: int # where it wants to be
+    size: int
+    entry: int
+    windowed: bool
+    memory: bytes # as it should look in memory
+    sections: [Section]
+    folders: [(int, int)] # places of its tables
+    stack: int
+    exports: {text: int} = {}
+    ordinals: {int: int} = {}
+    func table(n: int) -> (int, int) = my.folders.get(n) or (0, 0)
+
+func _bad(why: text)
+    fail error(why, kind: "program")
+func read(path: text, name: text, f: bytes) -> Image
+    if f.length() < 256 or f[0] != 0x4D or f[1] != 0x5A
+        _bad("'{name}' is not a program")
+    let h = f.u32(0x3C)
+    if h + 264 > f.length() or f.u32(h) != 0x4550
+        _bad("'{name}' is a program for DOS, not for 64-bit Windows")
+    let machine = f.u16(h + 4)
+    if machine == 0x14C
+        _bad("'{name}' is a 32-bit program. Mcode OS runs 64-bit programs only")
+    if machine != 0x8664
+        _bad("'{name}' was made for another kind of processor")
+    let o = h + 24
+    let size = f.u32(o + 56)
+    let heads = f.u32(o + 60)
+    if size > 512 * 1048576 or size < 4096
+        _bad("'{name}' is damaged")
+    let m = zero_bytes(size)
+    m.copy_from(0, f, 0, min(heads, min(f.length(), size)))
+    let sections: [Section] = []
+    let at = o + f.u16(h + 20)
+    for i in 0..<f.u16(h + 6)
+        let s = at + i * 40
+        let place = f.u32(s + 12)
+        let room = f.u32(s + 8)
+        let n = min(f.u32(s + 16), if room == 0 then f.u32(s + 16) else room)
+        let from = f.u32(s + 20)
+        if n > 0 and from > 0 and from < f.length() and place < size
+            m.copy_from(place, f, from, min(n, min(f.length() - from, size - place)))
+        sections.add(Section(f.text_at(s, 8), place, max(room, f.u32(s + 16)), f.u32(s + 36)))
+    let folders = [(f.u32(o + 112 + i * 8), f.u32(o + 116 + i * 8)) for i in 0..<min(16, f.u32(o + 108))]
+    let img = Image(name.lower(), path, f.number(o + 24, 8), size, f.u32(o + 16), f.u16(o + 68) == 2, m, sections, folders, f.number(o + 72, 8))
+    if img.table(14).0 != 0
+        _bad("'{name}' needs .NET, which Mcode OS does not have")
+    _read_exports(img)
+    return img
+func _name_at(b: bytes, at: int) -> text
+    var e = at
+    while e < b.length() and b[e] != 0
+        e += 1
+    return text(b.slice(at, e))
+func _read_exports(i: Image)
+    let (at, size) = i.table(0)
+    if at == 0
+        return
+    let b = i.memory
+    let places = b.u32(at + 28)
+    let names = b.u32(at + 32)
+    let numbers = b.u32(at + 36)
+    for k in 0..<b.u32(at + 24)
+        i.exports[_name_at(b, b.u32(names + k * 4))] = b.u32(places + b.u16(numbers + k * 2) * 4)
+    let first = b.u32(at + 16)
+    for k in 0..<b.u32(at + 20)
+        i.ordinals[first + k] = b.u32(places + k * 4)
+## Changes all addresses in the image for its real place.
+func relocate(i: Image, base: int) -> bytes
+    let m = i.memory.slice(0)
+    let shift = base - i.base
+    m.set_number(m.u32(0x3C) + 24 + 24, base, 8)
+    let (at, size) = i.table(5)
+    if shift == 0
+        return m
+    if at == 0
+        _bad("'{i.name}' cannot be loaded at another place")
+    var p = at
+    while p + 8 <= at + size
+        let page = m.u32(p)
+        let n = m.u32(p + 4)
+        if n < 8
+            break
+        for k in 0..<(n - 8) // 2
+            let e = m.u16(p + 8 + k * 2)
+            let where = page + (e & 0xfff)
+            match e >> 12
+                10 -> m.set_number(where, m.number(where, 8) + shift, 8)
+                3 -> m.set_number(where, m.u32(where) + shift, 4)
+                else -> pass
+        p += n
+    return m
+## What the image needs from others: library, and for each function its name (or "#number") and the place for the address.
+type Need(library: text, functions: [(text, int, int)])
+func needs(i: Image) -> [Need]
+    let out: [Need] = []
+    let b = i.memory
+    var p = i.table(1).0
+    while p != 0 and b.u32(p + 12) != 0
+        let list: [(text, int, int)] = []
+        let names = if b.u32(p) != 0 then b.u32(p) else b.u32(p + 16)
+        let places = b.u32(p + 16)
+        var k = 0
+        while true
+            let v = b.number(names + k * 8, 8)
+            if v == 0
+                break
+            if v < 0
+                list.add(("#{v & 0xffff}", places + k * 8, 0))
+            else
+                list.add((_name_at(b, (v & 0x7fffffff) + 2), places + k * 8, (v & 0x7fffffff) + 2))
+            k += 1
+        out.add(Need(_name_at(b, b.u32(p + 12)).lower(), list))
+        p += 20
+    return out

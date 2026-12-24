@@ -1,0 +1,240 @@
+## Files and folders for everything above: paths look like /Documents/letter.txt
+use hardware
+use "fat"
+use "../drivers/drive"
+use "../drivers/ahci"
+use "../drivers/nvme"
+use "../drivers/ide"
+use "../drivers/clock"
+
+type Item
+    name: text
+    path: text
+    folder: bool
+    size: int
+    changed: int # date << 16 | time
+    ## The date and time in a readable form.
+    func when() -> text
+        if my.changed == 0
+            return ""
+        let d = my.changed >> 16
+        let t = my.changed & 0xffff
+        return "{(d >> 9) + 1980}-{d >> 5 & 15:02}-{d & 31:02} {t >> 11:02}:{t >> 5 & 63:02}"
+
+type State
+    main: fat.Volume? = none
+    others: {text: fat.Volume} = {} # other disks, only for reading
+    changes = 0 # grows with every change, so that windows can look again
+    temporary = false
+let state = State()
+
+## Looks for all disks. The one we started from becomes "/".
+func start(more: [drive.Drive] = [])
+    if fat.clock.is_empty()
+        fat.clock.add(() -> clock.for_files())
+    for d in ahci.find() + nvme.find() + ide.find() + more
+        add_drive(d)
+    if state.main == none
+        say "storage: the start disk was not found, files live in memory until the computer is turned off"
+        let m = drive.Memory(zero_bytes(36 * 1048576))
+        fat.format(m, "MEMORY")
+        let v = fat.volumes(m)[0]
+        v.writable = true
+        state.main = v
+        state.temporary = true
+    for f in ["Documents", "Pictures", "Programs", "System", "Trash"]
+        if not exists("/" + f)
+            create_folder("/" + f)
+func add_drive(d: drive.Drive)
+    say "storage: {d.name()}, {size_text(d.sectors() * 512)}"
+    try
+        for v in fat.volumes(d, hardware.boot_disk())
+            if v.writable and state.main == none
+                state.main = v
+            else
+                v.writable = false
+                let base = if v.label == "" or v.label == "NO NAME" then "Disk" else v.label.title()
+                var name = base
+                var n = 2
+                while name in state.others
+                    name = "{base} {n}"
+                    n += 1
+                state.others[name] = v
+    catch e
+        say "storage: {e.message}"
+
+func size_text(n: int) -> text
+    if n < 1024
+        return "{n} bytes"
+    var x = n / 1024
+    for u in ["KB", "MB", "GB"]
+        if x < 1000
+            return if x < 10 then "{x:.1} {u}" else "{round(x)} {u}"
+        x = x / 1024
+    return "{x:.1} TB"
+
+# ------------------------------------------------ paths
+## Makes a path complete and simple: join("/Documents", "../a") is "/a".
+func join(folder: text, path: text) -> text
+    let parts: [text] = []
+    for p in (if path.starts_with("/") then path else folder + "/" + path).replace("\\", "/").split("/")
+        if p == ".."
+            if not parts.is_empty()
+                parts.pop()
+        else if p != "" and p != "."
+            parts.add(p)
+    return "/" + parts.join("/")
+func parent(path: text) -> text
+    let i = path.find_last("/") or 0
+    return if i == 0 then "/" else path.take(i)
+func name_of(path: text) -> text = path.drop((path.find_last("/") or -1) + 1)
+## The ending in small letters, such as ".txt".
+func ending(path: text) -> text
+    let n = name_of(path)
+    let i = n.find_last(".") or 0
+    return if i == 0 then "" else n.drop(i).lower()
+
+func _fail(m: text)
+    fail error(m, kind: "file")
+func _volume(path: text) -> (fat.Volume, text)
+    if path.lower().starts_with("/disks/")
+        let rest = path.drop(7)
+        for n in state.others.keys()
+            if rest.lower() == n.lower() or rest.lower().starts_with(n.lower() + "/")
+                return (state.others[n], rest.drop(n.length()))
+    return (state.main!, path)
+## The entry of a path; the start folder itself has first = root and no name.
+func _find(path: text) -> (fat.Volume, fat.Entry?)
+    let (v, rest) = _volume(path)
+    var e: fat.Entry? = fat.Entry("", true, 0, v.root)
+    for p in rest.split("/")
+        if p != ""
+            if e == none or not e!.folder
+                return (v, none)
+            e = v.find(e!.first, p)
+    return (v, e)
+func _need(path: text) -> (fat.Volume, fat.Entry)
+    let (v, e) = _find(path)
+    if e == none
+        _fail("'{path}' does not exist")
+    return (v, e!)
+
+func exists(path: text) -> bool = path == "/Disks" or _find(path).1 != none
+func is_folder(path: text) -> bool
+    if path == "/Disks"
+        return true
+    let e = _find(path).1
+    return e != none and e!.folder
+func info(path: text) -> Item?
+    let e = _find(path).1
+    return if e == none then none else Item(name_of(path), path, e!.folder, e!.size, e!.changed)
+## Everything in a folder: folders first, then by name.
+func list(path: text) -> [Item]
+    let out: [Item] = []
+    if path == "/Disks"
+        for n in state.others.keys()
+            out.add(Item(n, "/Disks/" + n, true, 0, 0))
+        return out
+    let (v, e) = _need(path)
+    if not e.folder
+        _fail("'{path}' is not a folder")
+    let base = if path == "/" then "/" else path + "/"
+    for x in v.list(e.first)
+        if x.attributes & 2 == 0 # not hidden
+            out.add(Item(x.name, base + x.name, x.folder, x.size, x.changed))
+    if path == "/" and not state.others.is_empty()
+        out.add(Item("Disks", "/Disks", true, 0, 0))
+    return out.sort_by(i -> (if i.folder then "0" else "1") + i.name.lower())
+
+func read(path: text) -> bytes
+    let (v, e) = _need(path)
+    if e.folder
+        _fail("'{path}' is a folder")
+    return v.open_file(e).read(0, e.size)
+func read_text(path: text) -> text = text(read(path))
+## Opens a file for reading and writing at any place.
+func open(path: text, create: bool = false) -> fat.File
+    let (v, e) = _find(path)
+    if e != none
+        if e!.folder
+            _fail("'{path}' is a folder")
+        return v.open_file(e!)
+    if not create
+        _fail("'{path}' does not exist")
+    let (w, home) = _need(parent(path))
+    state.changes += 1
+    return w.open_file(w.add(home.first, name_of(path), false))
+## Replaces a file. The new content is stored completely before the old one goes away.
+func write(path: text, data: bytes)
+    let (v, old) = _find(path)
+    if old == none
+        let f = open(path, true)
+        f.write(0, data)
+        f.save()
+    else
+        if old!.folder
+            _fail("'{path}' is a folder")
+        let fresh = fat.Entry(old!.name, false, 0, 0, 0, old!.home, old!.at, old!.long_at, old!.attributes)
+        let f = v.open_file(fresh)
+        f.write(0, data)
+        f.changed = true
+        f.save()
+        v.release_chain(old!.first)
+    v.drive.flush()
+    state.changes += 1
+func write_text(path: text, value: text) = write(path, bytes(value))
+func create_folder(path: text)
+    if exists(path)
+        return
+    let p = parent(path)
+    if not exists(p)
+        create_folder(p)
+    let (v, home) = _need(p)
+    v.new_folder(home.first, name_of(path))
+    state.changes += 1
+func remove(path: text)
+    if path == "/" or path in ["/System", "/EFI", "/Documents", "/Pictures", "/Programs", "/Trash", "/Disks"]
+        _fail("'{path}' is needed by the system")
+    let (v, e) = _need(path)
+    v.remove(e)
+    v.drive.flush()
+    state.changes += 1
+func move(from: text, to: text)
+    if from in ["/System", "/EFI", "/Documents", "/Pictures", "/Programs", "/Trash"]
+        _fail("'{from}' is needed by the system")
+    let (v, e) = _need(from)
+    let (w, home) = _need(parent(to))
+    if v.start != w.start or v.serial != w.serial
+        copy(from, to)
+        remove(from)
+        return
+    v.move(e, home.first, name_of(to))
+    v.drive.flush()
+    state.changes += 1
+func copy(from: text, to: text)
+    if (to + "/").lower().starts_with((from + "/").lower())
+        _fail("a folder cannot be copied into itself")
+    if is_folder(from)
+        create_folder(to)
+        for i in list(from)
+            copy(i.path, to + "/" + i.name)
+    else
+        write(to, read(from))
+## A name that is still free: "letter (2).txt"
+func free_name(path: text) -> text
+    if not exists(path)
+        return path
+    let e = name_of(path).drop(name_of(path).length() - ending(path).length())
+    let base = path.take(path.length() - e.length())
+    var n = 2
+    while exists("{base} ({n}){e}")
+        n += 1
+    return "{base} ({n}){e}"
+## Moves something into the trash.
+func throw_away(path: text)
+    if path.starts_with("/Trash/")
+        remove(path)
+    else
+        move(path, free_name("/Trash/" + name_of(path)))
+func free_space() -> int = state.main!.free_space()
+func total_space() -> int = state.main!.size()

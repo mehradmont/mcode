@@ -1,0 +1,64 @@
+## The devices inside of the computer (PCI)
+use hardware
+
+type Device(bus: int, slot: int, part: int, vendor: int, model: int, class: int, kind: int, interface_: int)
+    func _at(offset: int) -> int = 0x80000000 | (my.bus << 16) | (my.slot << 11) | (my.part << 8) | (offset & 0xfc)
+    func read(offset: int) -> int
+        hardware.port_write(0xCF8, me._at(offset), 4)
+        return hardware.port_read(0xCFC, 4)
+    func write(offset: int, value: int)
+        hardware.port_write(0xCF8, me._at(offset), 4)
+        hardware.port_write(0xCFC, value, 4)
+    ## The address of a memory area of the device, made visible for the driver.
+    func memory(number: int, size: int) -> int
+        let low = me.read(0x10 + number * 4)
+        var a = low & 0xfffffff0
+        if low >> 1 & 3 == 2
+            a = a | (me.read(0x14 + number * 4) << 32)
+        hardware.map_device(a, size)
+        return a
+    func ports(number: int) -> int = me.read(0x10 + number * 4) & 0xfffc
+    ## Lets the device read and write memory by itself.
+    func enable() = me.write(4, me.read(4) & 0xffff | 0x406)
+    func name() -> text = "{my.vendor:04x}:{my.model:04x}"
+    func what() -> text = match (my.class, my.kind)
+        (1, 1) -> "IDE disk controller"
+        (1, 6) -> "SATA disk controller"
+        (1, 8) -> "NVMe disk"
+        (2, 0) -> "Network card"
+        (3, _) -> "Graphics"
+        (4, _) -> "Sound"
+        (6, _) -> "Bridge"
+        (12, 3) -> "USB controller"
+        (12, 5) -> "SMBus"
+        (7, _) -> "Serial port"
+        else -> "Device"
+
+let devices: [Device] = []
+
+func _look(bus: int, slot: int, part: int) -> int
+    let d = Device(bus, slot, part, 0, 0, 0, 0, 0)
+    let id = d.read(0)
+    if id & 0xffff == 0xffff
+        return -1
+    let c = d.read(8)
+    devices.add(Device(bus, slot, part, id & 0xffff, id >> 16, c >> 24, c >> 16 & 255, c >> 8 & 255))
+    let kind = d.read(12) >> 16 & 255
+    if kind & 127 == 1 # a bridge to more devices
+        _bus(d.read(0x18) >> 8 & 255)
+    return kind
+let _seen: {int} = {}
+func _bus(bus: int)
+    if bus in _seen
+        return
+    _seen.add(bus)
+    for slot in 0..31
+        let kind = _look(bus, slot, 0)
+        if kind >= 0 and kind & 128 != 0
+            for part in 1..7
+                _look(bus, slot, part)
+func scan()
+    for b in 0..<8 # some computers hide buses that no bridge names
+        _bus(b)
+## All devices of one kind.
+func find(class: int, kind: int, interface_: int = -1) -> [Device] = devices.filter(d -> d.class == class and d.kind == kind and (interface_ < 0 or d.interface_ == interface_))

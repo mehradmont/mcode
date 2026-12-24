@@ -1,0 +1,389 @@
+## Reading pages and files from the web (HTTP and HTTPS), without ever waiting
+use binary
+use time
+use compress
+use "net"
+use "tls"
+use "trust"
+
+type Address(safe: bool, host: text, port: int, path: text)
+    func full() -> text = (if my.safe then "https://" else "http://") + my.host + (if my.port == (if my.safe then 443 else 80) then "" else ":{my.port}") + my.path
+## Reads an address such as "example.com/page"; none when it makes no sense.
+func parse(t0: text) -> Address?
+    var t = t0.trim().before("#")
+    var safe = true
+    let given = "://" in t
+    if given
+        let kind = t.before("://").lower()
+        if kind != "http" and kind != "https"
+            return none
+        safe = kind == "https"
+        t = t.after("://")
+    var i = t.length()
+    for c in ["/", "?"]
+        i = min(i, t.find(c) or i)
+    let host = t.take(i).after("@")
+    let h = (if "@" in t.take(i) then host else t.take(i)).lower()
+    var path = t.drop(i)
+    if not path.starts_with("/")
+        path = "/" + path
+    let port = h.after(":").to_int()
+    let name = h.before(":")
+    if name == "" or " " in name
+        return none
+    if not given and (port != none or net.parse_address(name) != none or name == "localhost")
+        safe = false # addresses in the own network rarely have a certificate
+    return Address(safe, name, port or (if safe then 443 else 80), _escape(path))
+func _escape(p: text) -> text
+    var out = ""
+    for c in p.chars()
+        let k = c.code()
+        if k <= 32 or k >= 127 or c in "\"<>^`\{|\}"
+            for b in bytes(c)
+                out += "%{b:02X}"
+        else
+            out += c
+    return out
+## The complete address of a link on a page.
+func join(base: Address, link: text) -> text
+    let l = link.trim()
+    if "://" in l.before("?") or l.starts_with("mailto:") or l.starts_with("javascript:") or l.starts_with("data:")
+        return l
+    if l.starts_with("//")
+        return (if base.safe then "https:" else "http:") + l
+    let root = Address(base.safe, base.host, base.port, "").full()
+    if l.starts_with("/")
+        return root + l
+    let page = base.path.before("?")
+    if l.starts_with("?")
+        return root + page + l
+    let parts = page.take((page.find_last("/") or 0) + 1).split("/")
+    parts.pop()
+    for p in l.before("?").split("/")
+        if p == ".."
+            if parts.length() > 1
+                parts.pop()
+        else if p != "."
+            parts.add(p)
+    return root + parts.join("/") + (if "?" in l then "?" + l.after("?") else "")
+
+## Some networks only let programs out through another computer: "10.0.0.1:8080", or "".
+type Way
+    proxy: text = ""
+let way = Way()
+
+## A computer in the own network is reached without the proxy.
+func _is_near(host: text) -> bool
+    let a = net.parse_address(host)
+    return a != none and (a! >> 24 in [10, 127] or a! >> 16 == 0xC0A8 or a! >> 20 == 0xAC1)
+## Connections that stay open after an answer: the next question to the same server uses them.
+type Line(key: text, wire: net.Connection, safe: tls.Safe?, since: int, warning: text, cipher_name: text)
+let _lines: [Line] = []
+func _take_line(key: text) -> Line?
+    for (i, l) in _lines.indexed()
+        if l.key == key
+            _lines.remove_at(i)
+            if l.wire.open and not l.wire.closed and l.wire.incoming.length() == 0
+                return l
+            l.wire.close()
+            return none
+    return none
+## Closes connections that nobody has used for some seconds. Call it all the time.
+func sweep()
+    if not _lines.is_empty() and (_lines.length() > 8 or net.now() - _lines[0].since > 8000 or _lines[0].wire.closed)
+        _lines.remove_at(0).wire.close()
+
+let _cookies: {text: {text: text}} = {}
+type Fetch
+    address: Address
+    post: text? = none # a form
+    status = 0
+    headers: {text: text} = {}
+    body: bytes = zero_bytes(0)
+    done = false
+    problem = ""
+    warning = "" # the connection is not safe, because ...
+    cipher_name = ""
+    step = "Looking for the server"
+    size = 0 # what the server has promised, 0 = unknown
+    allow_unsafe = false
+    _lookup: net.Lookup? = none
+    _wire: net.Connection? = none
+    _safe: tls.Safe? = none
+    _asked = false
+    _through = 0 # 0 direct, 1 asking the proxy, 2 it has agreed
+    _raw: bytes = zero_bytes(0)
+    _turns = 0
+    _active = 0
+    _again = false
+    _old = false # an open connection was used again
+    _at = 0 # how far a body in pieces was read
+    func _key() -> text = "{my.address.safe} {my.address.host}:{my.address.port}"
+    ## The answer is complete: the connection may serve the next question.
+    func _keep(used: int)
+        if my._wire != none and my._raw.length() == used and not my._wire!.closed and (my.headers.get("connection") or "").lower() != "close" and (my._safe == none or (not my._safe!.closed and my.warning == ""))
+            _lines.add(Line(me._key(), my._wire!, my._safe, net.now(), my.warning, my.cipher_name))
+            my._wire = none
+            my._safe = none
+    func _fail(why: text)
+        # a connection that breaks before anything came gets a second chance
+        if not my._again and my.status == 0 and my.post == none and my._wire != none and why != "stopped" and why != "unsafe"
+            say "web: {my.address.host}: {why} Trying again."
+            me._end()
+            my._again = true
+            my.done = false
+            my._raw = zero_bytes(0)
+            my._lookup = none
+            my._asked = false
+            my._through = 0
+            my._active = 0
+            my._at = 0
+            my._old = true # do not take another old connection
+            return
+        my.problem = why
+        me._end()
+    func _end()
+        my.done = true
+        if my._safe != none
+            my._safe!.close()
+        if my._wire != none
+            if my._safe != none and my._safe!.outgoing.length() > 0
+                my._wire!.send(my._safe!.outgoing)
+            my._wire!.close()
+            my._wire = none
+        my._safe = none
+    func stop()
+        if not my.done
+            me._fail("stopped")
+    ## Does the next piece of work. Call it often, until 'done'.
+    func tick()
+        if my.done
+            return
+        if net.state.is_empty() or not net.state[0].ready
+            me._fail("There is no network connection.")
+            return
+        let now = net.now()
+        if my._active == 0
+            my._active = now
+        if now - my._active > 25000
+            me._fail("The server does not answer any more.")
+            return
+        if my._wire == none and not my._old
+            my._old = true
+            let l = _take_line(me._key())
+            if l != none
+                my._wire = l!.wire
+                my._safe = l!.safe
+                my.warning = l!.warning
+                my.cipher_name = l!.cipher_name
+                my._through = 2
+        if my._wire == none
+            let proxy = if _is_near(my.address.host) then "" else way.proxy.trim()
+            if my._lookup == none
+                my._lookup = net.lookup(if proxy != "" then proxy.before(":") else my.address.host)
+            let l = my._lookup!
+            if l.done
+                if l.address == 0
+                    me._fail("There is no server named {l.name}.")
+                    return
+                my.step = "Connecting"
+                my._through = if proxy != "" and my.address.safe then 1 else 0
+                my._wire = net.connect(l.address, if proxy != "" then proxy.after(":").to_int() or 8080 else my.address.port)
+                if my.address.safe
+                    let t = time.now()
+                    my._safe = tls.Safe(my.address.host, int(t.format("yyyyMMddHHmm")))
+                    my._safe!.start()
+            return
+        let w = my._wire!
+        if not w.open and not w.closed
+            return
+        if my._through == 1
+            if not my._asked
+                my._asked = true
+                let to = "{my.address.host}:{my.address.port}"
+                w.send(bytes("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n"))
+            let end = _find(w.incoming, "\r\n\r\n")
+            if end < 0
+                if w.closed
+                    me._fail("The proxy {way.proxy} does not answer.")
+                return
+            let answer = text(w.incoming.slice(0, end)).before("\r\n")
+            if " 200" not in answer
+                me._fail("The proxy {way.proxy} refuses to connect to {my.address.host}: {answer.after(" ")}.")
+                return
+            w.incoming = w.incoming.slice(end + 4)
+            my._through = 2
+            my._asked = false
+        if my.address.safe
+            let s = my._safe!
+            if s.outgoing.length() > 0 and w.open
+                w.send(s.outgoing)
+                s.outgoing = zero_bytes(0)
+            let b = w.take()
+            if b.length() > 0
+                my._active = now
+                s.feed(b)
+                if s.outgoing.length() > 0
+                    w.send(s.outgoing)
+                    s.outgoing = zero_bytes(0)
+            if s.ready and not my._asked
+                my.cipher_name = s.cipher_name
+                if s.warning != ""
+                    my.warning = s.warning
+                    if not my.allow_unsafe
+                        me._fail("unsafe")
+                        return
+                my._asked = true
+                my.step = "Waiting for the answer"
+                s.send(bytes(me._request()))
+                w.send(s.outgoing)
+                s.outgoing = zero_bytes(0)
+            if s.incoming.length() > 0
+                my._raw.extend_with(s.incoming)
+                s.incoming = zero_bytes(0)
+            if s.problem != ""
+                me._fail("No safe connection: {s.problem}.")
+                return
+            me._read(s.closed or (w.closed and w.incoming.length() == 0), w.problem)
+        else
+            if w.open and not my._asked
+                my._asked = true
+                my.warning = "this page came without encryption"
+                my.step = "Waiting for the answer"
+                w.send(bytes(me._request()))
+            let b = w.take()
+            if b.length() > 0
+                my._active = now
+                my._raw.extend_with(b)
+            me._read(w.closed, w.problem)
+    func _request() -> text
+        let a = my.address
+        let c = _cookies.get(a.host)
+        let e = "\r\n"
+        let target = if way.proxy != "" and not a.safe and not _is_near(a.host) then a.full() else a.path
+        var r = "{if my.post == none then "GET" else "POST"} {target} HTTP/1.1{e}Host: {a.host}{if a.port in [80, 443] then "" else ":{a.port}"}{e}User-Agent: Mozilla/5.0 (Mcode OS; x86_64) McodeBrowser/1.0{e}Accept: text/html,text/plain,image/png,image/jpeg,*/*;q=0.5{e}Accept-Language: en,fa;q=0.7{e}Accept-Encoding: gzip{e}Connection: keep-alive{e}"
+        if c != none and not c!.is_empty()
+            r += "Cookie: " + [k + "=" + v for k, v in c!].join("; ") + e
+        if my.post != none
+            r += "Content-Type: application/x-www-form-urlencoded{e}Content-Length: {my.post!.byte_length()}{e}"
+        return r + e + (my.post or "")
+    func _read(ended: bool, trouble: text)
+        if my.status == 0
+            let i = _find(my._raw, "\r\n\r\n")
+            if i < 0
+                if ended
+                    me._fail(if trouble != "" then "The server cannot be reached: {trouble}." else "The server sent no answer.")
+                return
+            let lines = text(my._raw.slice(0, i)).split("\r\n")
+            my.status = lines[0].split(" ").get(1)!.to_int() or 0
+            for l in lines.drop(1)
+                let k = l.before(":").trim().lower()
+                let v = l.after(":").trim()
+                if k == "set-cookie"
+                    let h = my.address.host
+                    if h not in _cookies
+                        _cookies[h] = {}
+                    let pair = v.before(";")
+                    if "=" in pair and _cookies[h].length() < 40
+                        _cookies[h][pair.before("=").trim()] = pair.after("=").trim()
+                else
+                    my.headers[k] = v
+            my._raw = my._raw.slice(i + 4)
+            my.size = (my.headers.get("content-length") or "").to_int() or 0
+            my.step = "Loading"
+            if my.status in [301, 302, 303, 307, 308] and "location" in my.headers and my._turns < 8
+                me._follow(join(my.address, my.headers["location"]))
+                return
+        if my._raw.length() > 40000000
+            me._fail("This is too large.")
+            return
+        if (my.headers.get("transfer-encoding") or "").lower() == "chunked"
+            if me._pieces()
+                me._keep(my._at)
+                me._complete(my.body)
+            else if ended
+                me._fail("The connection ended too early.")
+        else if my.size > 0 and my._raw.length() >= my.size
+            me._keep(my.size)
+            me._complete(my._raw.slice(0, my.size))
+        else if my.status in [204, 304] or ("content-length" in my.headers and my.size == 0)
+            me._keep(0)
+            me._complete(zero_bytes(0))
+        else if ended
+            if my.size > 0
+                me._fail("The connection ended too early.")
+            else
+                me._complete(my._raw)
+    ## Joins the pieces of a "chunked" answer; true when the last one is there.
+    func _pieces() -> bool
+        let b = my._raw
+        while true
+            var i = my._at
+            while i + 1 < b.length() and not (b[i] == 13 and b[i + 1] == 10)
+                i += 1
+            if i + 1 >= b.length()
+                return false
+            let n = ("0x" + text(b.slice(my._at, i)).before(";").trim()).to_int() or -1
+            if n < 0
+                fail error("The answer of the server is damaged.", kind: "web")
+            if n == 0
+                # an empty line ends it, sometimes after more headers
+                var k = i
+                while k + 3 < b.length()
+                    if b[k] == 13 and b[k + 1] == 10 and b[k + 2] == 13 and b[k + 3] == 10
+                        my._at = k + 4
+                        return true
+                    k += 1
+                return false
+            if i + 2 + n + 2 > b.length()
+                return false
+            my.body.extend_with(b.slice(i + 2, i + 2 + n))
+            my._at = i + 2 + n + 2
+    func received() -> int = my._raw.length()
+    func _complete(b: bytes)
+        my.body = if (my.headers.get("content-encoding") or "") == "gzip" and b.length() > 18 then _gunzip(b) else b
+        me._end()
+    func _follow(to: text)
+        let a = parse(to)
+        let turns = my._turns + 1
+        me._end()
+        if a == none
+            my.problem = "The page has moved to a place that makes no sense."
+            return
+        if my.status in [301, 302, 303]
+            my.post = none
+        my.address = a!
+        my.done = false
+        my.status = 0
+        my.headers = {}
+        my.warning = ""
+        my._raw = zero_bytes(0)
+        my._lookup = none
+        my._asked = false
+        my._through = 0
+        my._old = false
+        my._at = 0
+        my.body = zero_bytes(0)
+        my._turns = turns
+    ## The kind of content, such as "text/html".
+    func kind() -> text = (my.headers.get("content-type") or "text/html").before(";").trim().lower()
+    func to_text() -> text
+        let c = (my.headers.get("content-type") or "").lower()
+        let head = text(my.body.slice(0, min(my.body.length(), 1500))).lower()
+        if "8859-1" in c or "windows-1252" in c or ("utf-8" not in c and ("charset=iso-8859-1" in head or "charset=\"iso-8859-1" in head or "charset=windows-1252" in head))
+            return [char(b) for b in my.body].join("")
+        return text(my.body)
+func _find(b: bytes, t: text) -> int
+    let k = bytes(t)
+    for i in 0..b.length() - k.length()
+        if b[i] == k[0] and b.slice(i, i + k.length()) == k
+            return i
+    return -1
+func _gunzip(b: bytes) -> bytes
+    try
+        return compress.gunzip(b)
+    catch e
+        return b
+func fetch(address: text, form: text? = none) -> Fetch?
+    let a = parse(address)
+    return if a == none then none else Fetch(a!, form)

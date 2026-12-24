@@ -1,0 +1,183 @@
+# Mcode OS: a small operating system for 64-bit PCs, written in Mcode.
+# Build it with:  mcode build main.mcode --os --disk disk -o McodeOS.img
+use hardware
+use canvas
+use "drivers/pci"
+use "drivers/clock"
+use "drivers/input"
+use "drivers/ps2"
+use "drivers/usb"
+use "drivers/e1000"
+use "net/net"
+use "net/trust"
+use "net/web"
+use "system/storage"
+use "system/settings"
+use "ui/theme"
+use "ui/shell"
+use "apps/about"
+use "apps/calculator"
+use "apps/files"
+use "apps/editor"
+use "apps/terminal"
+use "apps/preferences"
+use "apps/monitor"
+use "apps/paint"
+use "apps/viewer"
+use "apps/snake"
+use "apps/mines"
+use "apps/blocks"
+use "apps/browser"
+use "programs/process"
+use "programs/windows"
+use "system/console"
+
+func splash(step: text)
+    let w = hardware.screen_width()
+    let h = hardware.screen_height()
+    let c = canvas.new(w, 200, 0xff0a111d)
+    theme.star(c, w / 2, 70.0, 44.0, 0xff2bb8b3)
+    theme.star(c, w / 2, 70.0, 21.0, 0xff0a111d)
+    c.circle(w // 2, 70, 7, 0xfff0a830)
+    c.text(theme.bold, "Mcode OS", w / 2 - theme.bold.width("Mcode OS", 20.0) / 2, 134, 20.0, 0xffe6ecf6)
+    c.text(theme.font, step, w / 2 - theme.font.width(step, 13.0) / 2, 166, 13.0, 0xff93a3bd)
+    show_at(c, h // 2 - 120)
+func show_at(c: canvas.Canvas, y: int)
+    let all = canvas.new(hardware.screen_width(), hardware.screen_height(), 0xff0a111d)
+    all.copy_part(c, 0, 0, c.width, c.height, 0, y)
+    all.show(0, 0, all.width, all.height)
+
+say "Mcode OS {about.version} on {hardware.processor_name()}, {hardware.memory_total() // 1048576} MB"
+splash("Starting")
+clock.start()
+pci.scan()
+say "input: {ps2.start()}"
+splash("Looking for devices")
+usb.start()
+storage.start([d for d in usb.drives])
+usb.on_drive.add(d -> new_drive(d))
+func new_drive(d: usb.Disk)
+    let before = storage.state.others.length()
+    storage.add_drive(d)
+    if storage.state.others.length() > before
+        shell.toast("A disk was plugged in", "{d.name()} is under Files, Disks", "usb")
+settings.load()
+splash("Looking for a network")
+try
+    let card = e1000.find()
+    if card != none
+        net.start(card!, card!.address, () -> hardware.ticks())
+        trust.add_roots(embed("assets/roots.bin"))
+        web.way.proxy = settings.now.proxy
+        # more authorities that the owner of this computer trusts
+        if storage.is_folder("/System/Authorities")
+            for i in storage.list("/System/Authorities")
+                say "net: {trust.add_text(storage.read_text(i.path))} from {i.name}"
+        say "net: card {card!.address.to_hex()}, {trust.roots.length()} authorities"
+catch e
+    say "net: {e.message}"
+splash("Preparing the desktop")
+shell.start(hardware.screen_width(), hardware.screen_height())
+shell.state.power.add(what -> if what == "off" then hardware.shut_down() else hardware.restart())
+
+func app(name: text, tile: text, words: text, open: func()) = shell.state.apps.add(shell.AppInfo(name, tile, words, open))
+app("Files", "files", "folders documents disk explorer", () -> files.open())
+app("Browser", "browser", "internet web pages search download", () -> browser.open())
+app("Terminal", "terminal", "commands shell console", () -> terminal.open())
+app("Text Editor", "editor", "write notes code program", () -> editor.open())
+app("Paint", "paint", "draw picture", () -> paint.open())
+app("Calculator", "calculator", "math numbers formula", () -> calculator.open())
+app("System Monitor", "monitor", "processor memory task manager programs", () -> monitor.open())
+app("Settings", "settings", "colors wallpaper screen clock mouse preferences", () -> preferences.open())
+app("Snake", "snake", "game play", () -> snake.open())
+app("Mines", "mines", "game play", () -> mines.open())
+app("Blocks", "tetris", "game play tetris", () -> blocks.open())
+app("Welcome", "about", "about system info computer keyboard help", () -> about.open())
+
+shell.state.openers.add((viewer.endings, p -> viewer.open(p)))
+shell.state.openers.add((["folder"], p -> files.open(p)))
+shell.state.openers.add(([""], p -> open_other(p)))
+func open_other(p: text)
+    if storage.is_folder(p)
+        files.open(p)
+    else
+        editor.open_file(p)
+shell.open_file_as.add(p -> editor.open_file(p))
+files.edit_text.add(p -> editor.open_file(p))
+files.set_wallpaper.add(p -> viewer.use_as_wallpaper(p))
+files.open_terminal.add(p -> terminal.open(p))
+shell.state.openers.add(([".html", ".htm"], p -> browser.open("file:" + p)))
+# programs for Windows
+windows.start()
+type ProgramJob(p: process.Process)
+    func running() -> bool = not my.p.ended
+    func stop() = my.p.stop(1)
+    func code() -> int = my.p.code
+terminal.start_program.add((path, words, out, folder) -> run_program(path, words, out, folder))
+func run_program(path: text, words: [text], out: console.Console, folder: text) -> terminal.Job?
+    let p = process.start(path, process.command_line([process.to_windows(path)] + words), out, folder)
+    return if p.console == none then none else ProgramJob(p)
+shell.state.openers.add(([".exe"], p -> open_program(p)))
+## A program was opened from the desktop: those that write text get a terminal.
+func open_program(path: text)
+    try
+        if process.is_windowed(path)
+            process.start(path, process.command_line([process.to_windows(path)]), none, storage.parent(path))
+        else
+            terminal.open(storage.parent(path), "\"{storage.name_of(path)}\"")
+    catch e
+        shell.tell("This program cannot run", e.message, "alert")
+process.on_crash.add((name, why) -> shell.tell("{name} was stopped", "The program said: {why}", "bug"))
+process.open_document.add(p -> if "://" in p then browser.open(p) else shell.open_file(p))
+monitor.programs.add(() -> [monitor.Running(p.id, p.name, p.memory, p.busy, () -> p.stop(1)) for p in process.list])
+shell.state.status.add(() -> network_status())
+func network_status() -> text
+    if net.state.is_empty()
+        return "State|no network card found"
+    let s = net.state[0]
+    if not s.ready
+        return "State|{if s.card.link() then "waiting for an address" else "the cable is not connected"}"
+    return "State|connected\nAddress|{net.address_text(s.address)}\nRouter|{net.address_text(s.router)}\nName server|{net.address_text(s.names)}\nReceived|{storage.size_text(s.received)}\nSent|{storage.size_text(s.sent)}"
+shell.desktop_items.add(shell.MenuItem("Files", () -> files.open(), "folder", "Win+E"))
+shell.desktop_items.add(shell.MenuItem("Terminal", () -> terminal.open(), "terminal", "Win+R"))
+shell.desktop_items.add(shell.MenuItem("-", shell.none_))
+shell.desktop_items.add(shell.MenuItem("Change the look", () -> preferences.open(), "palette"))
+shell.desktop_items.add(shell.MenuItem("About this computer", () -> about.open(), "info"))
+if settings.now.welcome
+    settings.now.welcome = false
+    settings.save()
+    about.open()
+# commands for every start; with the first line "# log" their output also goes to the log
+if storage.exists("/System/start.sh")
+    let t = terminal.open("/Documents", "/System/start.sh")
+    t.out.logged = storage.read_text("/System/start.sh").starts_with("# log")
+say "desktop ready after {hardware.ticks()} ms"
+
+while true
+    ps2.poll()
+    usb.tick()
+    input.state.tick()
+    if not input.state.queue.is_empty()
+        let events = input.state.queue
+        input.state.queue = []
+        for e in events
+            try
+                shell.handle(e)
+            catch x
+                say "event: {x.message} at {x.place}"
+    monitor.sample()
+    try
+        net.poll()
+        web.sweep()
+    catch x
+        say "net: {x.message} at {x.place}"
+    let address = if net.state.is_empty() or not net.state[0].ready then "" else net.address_text(net.state[0].address)
+    if address != shell.state.network
+        shell.state.network = address
+        shell.damage(shell.state.width - 400, shell.work_height(), 400, 100)
+    try
+        shell.tick()
+    catch x
+        say "shell: {x.message} at {x.place}"
+    if not process.run(10)
+        hardware.wait()

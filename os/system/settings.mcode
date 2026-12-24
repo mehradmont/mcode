@@ -1,0 +1,40 @@
+## What the user has chosen; kept in /System/settings.json
+use json
+use "storage"
+
+type Settings
+    dark: bool = true
+    accent: int = 0xff2bb8b3
+    wallpaper: text = "Night"
+    clock_24: bool = true
+    mouse_speed: float = 1.0
+    time_offset: int = 0 # minutes from the clock of the computer
+    screen: text = "1280x800"
+    dock: [text] = ["files", "terminal", "editor", "browser", "paint", "settings"]
+    welcome: bool = true
+    proxy: text = "" # "address:port" when the network needs it
+
+let now = Settings()
+let _file = "/System/settings.json"
+func load()
+    if storage.exists(_file)
+        try
+            let s: Settings = json.parse(storage.read_text(_file))
+            now.dark = s.dark
+            now.accent = s.accent
+            now.wallpaper = s.wallpaper
+            now.clock_24 = s.clock_24
+            now.mouse_speed = clamp(s.mouse_speed, 0.3, 3.0)
+            now.time_offset = s.time_offset
+            now.screen = s.screen
+            now.dock = s.dock
+            now.welcome = s.welcome
+            now.proxy = s.proxy
+        catch e
+            say "settings: {e.message}"
+func save()
+    try
+        storage.write_text(_file, json.pretty(now))
+        storage.write_text("/System/display.txt", now.screen)
+    catch e
+        say "settings: {e.message}"

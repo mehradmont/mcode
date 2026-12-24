@@ -1,0 +1,372 @@
+## The parts of a window: buttons, fields, lists. A window draws all of itself for every
+## event; each part answers at once whether it was used: if ui.button("Save", ...)
+use canvas
+use hardware
+use "theme"
+use "../drivers/input"
+
+## Text that was copied.
+type Clipboard
+    value: text = ""
+let clipboard = Clipboard()
+
+type FieldState
+    cursor = 0
+    anchor = 0
+    scroll = 0.0
+type ScrollState
+    at = 0
+    grab = -1
+
+type Ui
+    c: canvas.Canvas
+    width: int
+    height: int
+    # the mouse, counted from the top left corner of the content
+    x = -1
+    y = -1
+    down = false # the left button is held
+    clicked = false # it was pressed just now
+    released = false
+    right = false
+    double = false
+    wheel = 0
+    key: input.Key? = none
+    active = true
+    # the state between two drawings
+    focus = ""
+    pressed = ""
+    again = false # something changed; draw once more
+    submitted = "" # the field in which Enter was pressed
+    cursor = "arrow"
+    order: [text] = []
+    fields: {text: FieldState} = {}
+    scrolls: {text: ScrollState} = {}
+    covered = false # a menu lies over the window
+    blink = 0
+    _drag_x = 0
+    _drag_y = 0
+
+    func over(x: int, y: int, w: int, h: int) -> bool = not my.covered and my.x >= x and my.y >= y and my.x < x + w and my.y < y + h
+    ## Redraws the window soon.
+    func change()
+        my.again = true
+    ## Uses up the key, so that nothing else reacts to it.
+    func take_key()
+        my.key = none
+    ## Is this shortcut pressed? "ctrl+s"
+    func shortcut(combo: text) -> bool
+        if my.key != none and my.key!.combo() == combo
+            my.key = none
+            my.again = true
+            return true
+        return false
+    func begin()
+        my.order.clear()
+        my.submitted = ""
+        my.cursor = "arrow"
+    func finish()
+        if my.key != none and (my.key!.combo() == "tab" or my.key!.combo() == "shift+tab") and not my.order.is_empty()
+            let i = my.order.index_of(my.focus)
+            my.focus = my.order[if my.key!.shift then (i - 1 + my.order.length()) % my.order.length() else (i + 1) % my.order.length()]
+            my.again = true
+        if my.released
+            my.pressed = ""
+    ## A part that can be clicked: true when it was clicked.
+    func area(id: text, x: int, y: int, w: int, h: int, focusable: bool = false) -> bool
+        let inside = me.over(x, y, w, h)
+        if focusable
+            my.order.add(id)
+            if my.focus == id and my.key != none and my.key!.name in ["enter", "space"] and my.active and not my.key!.ctrl
+                me.take_key()
+                my.again = true
+                return true
+        if inside and my.clicked
+            my.pressed = id
+            my.again = true
+        if my.released and my.pressed == id
+            my.again = true
+            return inside
+        return false
+
+    # ------------------------------------------------ text
+    func text(value: text, x: int, y: int, size: float = 14.0, color: int = 0, font: canvas.Font? = none, align: text = "left", width: int = 0)
+        let f = font or theme.font
+        let v = if width > 0 then f.shorten(value, size, float(width)) else value
+        let w = if align == "left" then 0.0 else f.width(v, size)
+        my.c.text(f, v, x + (if align == "center" then (width - w) / 2 else if align == "right" then width - w else 0.0), y, size, if color == 0 then theme.now.text else color)
+    func title(value: text, x: int, y: int, size: float = 20.0) = me.text(value, x, y, size, 0, theme.bold)
+    ## Text over several lines; returns the height it needed.
+    func paragraph(value: text, x: int, y: int, width: int, size: float = 14.0, color: int = 0, font: canvas.Font? = none) -> int
+        let h = round(size * 1.5)
+        var top = y
+        for l in wrap(font or theme.font, value, size, width)
+            me.text(l, x, top, size, color, font)
+            top += h
+        return top - y
+    func icon(name: text, x: int, y: int, size: int = 18, color: int = 0) = theme.icon(my.c, name, x, y, size, if color == 0 then theme.now.text else color)
+
+    # ------------------------------------------------ parts
+    ## style: "normal", "main" (colored), "flat", "danger"
+    func button(label: text, x: int, y: int, w: int, h: int = 34, style: text = "normal", icon: text = "", enabled: bool = true, id: text = "") -> bool
+        let key = if id != "" then id else "{label}{icon}{x},{y}"
+        let hit = enabled and me.area(key, x, y, w, h, true)
+        let t = theme.now
+        let on = enabled and me.over(x, y, w, h)
+        let held = my.pressed == key and on
+        let color = match style
+            "main" -> if held then canvas.mix(t.accent, 0xff000000, 0.18) else if on then canvas.mix(t.accent, 0xffffffff, 0.14) else t.accent
+            "danger" -> if on then canvas.mix(t.danger, 0xffffffff, 0.12) else t.danger
+            "flat" -> if held then t.press else if on then t.hover else 0
+            else -> if held then t.press else if on then t.hover else t.raised
+        if color != 0
+            my.c.round(x, y, w, h, 7.0, if enabled then color else canvas.alpha(color, 120))
+        if style == "normal"
+            my.c.outline(x, y, w, h, 7.0, t.line)
+        if my.focus == key and my.active
+            my.c.outline(x - 2, y - 2, w + 4, h + 4, 9.0, canvas.alpha(t.accent, 170), 1.6)
+        let ink = if not enabled then t.faint else if style == "main" then t.on_accent else if style == "danger" then 0xffffffff else t.text
+        let f = if style == "main" then theme.bold else theme.font
+        let tw = if label == "" then 0 else round(f.width(label, 13.5))
+        let iw = if icon == "" then 0 else 17
+        let gap = if label != "" and icon != "" then 7 else 0
+        var at = x + (w - tw - iw - gap) // 2
+        if icon != ""
+            theme.icon(my.c, icon, at, y + (h - 17) // 2, 17, ink)
+            at += iw + gap
+        if label != ""
+            my.c.text(f, label, float(at), y + (h - 17) // 2, 13.5, ink)
+        return hit
+    ## A small button with only an icon.
+    func tool(icon: text, x: int, y: int, size: int = 32, on: bool = false, enabled: bool = true, tint: int = 0) -> bool
+        let key = "{icon}{x},{y}"
+        let hit = enabled and me.area(key, x, y, size, size)
+        let t = theme.now
+        let over = enabled and me.over(x, y, size, size)
+        if on or over
+            my.c.round(x, y, size, size, 7.0, if on then t.select else if my.pressed == key then t.press else t.hover)
+        let k = size * 9 // 16
+        theme.icon(my.c, icon, x + (size - k) // 2, y + (size - k) // 2, k, if not enabled then t.faint else if tint != 0 then tint else if on then t.accent else t.text)
+        return hit
+    func check(label: text, value: bool, x: int, y: int) -> bool
+        let w = 44 + 10 + round(theme.font.width(label, 14.0))
+        let hit = me.area("check {label}{y}", x, y, w, 24, true)
+        let v = if hit then not value else value
+        let t = theme.now
+        my.c.round(x, y, 42, 24, 12.0, if v then t.accent else t.press)
+        my.c.circle(x + (if v then 30 else 12), y + 12, 9, if v then t.on_accent else t.text)
+        if my.focus == "check {label}{y}" and my.active
+            my.c.outline(x - 2, y - 2, 46, 28, 14.0, canvas.alpha(t.accent, 170), 1.6)
+        me.text(label, x + 54, y + 3)
+        return v
+    ## One of several: returns the chosen position.
+    func choice(labels: [text], chosen: int, x: int, y: int, w: int, h: int = 32) -> int
+        let t = theme.now
+        var out = chosen
+        let each = w // labels.length()
+        my.c.round(x, y, w, h, 8.0, t.field)
+        my.c.outline(x, y, w, h, 8.0, t.line)
+        for i in 0..<labels.length()
+            if me.area("choice {labels[i]}{x}{y}", x + i * each, y, each, h)
+                out = i
+            if i == out
+                my.c.round(x + i * each + 3, y + 3, each - 6, h - 6, 6.0, t.accent)
+            else if me.over(x + i * each, y, each, h)
+                my.c.round(x + i * each + 3, y + 3, each - 6, h - 6, 6.0, t.hover)
+            me.text(labels[i], x + i * each, y + (h - 17) // 2, 13.5, if i == out then t.on_accent else t.text, none, "center", each)
+        return out
+    func slider(id: text, value: float, x: int, y: int, w: int) -> float
+        let t = theme.now
+        var v = clamp(value, 0.0, 1.0)
+        me.area(id, x - 8, y, w + 16, 24)
+        if my.pressed == id and my.down
+            v = clamp((my.x - x) / w, 0.0, 1.0)
+            if v != value
+                my.again = true
+        my.c.round(x, y + 10, w, 4, 2.0, t.press)
+        my.c.round(x, y + 10, round(w * v), 4, 2.0, t.accent)
+        my.c.circle(x + round(w * v), y + 12, if my.pressed == id then 9 else 8, t.accent)
+        return v
+    func progress(value: float, x: int, y: int, w: int, h: int = 8, color: int = 0)
+        my.c.round(x, y, w, h, h / 2, theme.now.press)
+        if value > 0
+            my.c.round(x, y, max(h, round(w * min(value, 1.0))), h, h / 2, if color == 0 then theme.now.accent else color)
+    func line(x: int, y: int, w: int) = my.c.fill(x, y, w, 1, theme.now.line)
+
+    ## A line of text to write in. Returns the new text; Enter sets 'submitted'.
+    func field(id: text, value: text, x: int, y: int, w: int, hint: text = "", secret: bool = false, h: int = 34, icon: text = "") -> text
+        let t = theme.now
+        if id not in my.fields
+            my.fields[id] = FieldState(value.length(), value.length())
+        let s = my.fields[id]
+        var v = value
+        s.cursor = min(s.cursor, v.length())
+        s.anchor = min(s.anchor, v.length())
+        my.order.add(id)
+        let left = x + (if icon == "" then 11 else 34)
+        let room = w - (left - x) - 10
+        let shown0 = if secret then "•".repeat(v.length()) else v
+        if me.over(x, y, w, h)
+            my.cursor = "text"
+        if me.over(x, y, w, h) and my.clicked
+            my.focus = id
+            my.pressed = id
+            my.blink = hardware.ticks()
+            s.cursor = _letter_at(theme.font, shown0, 14.0, my.x - left + s.scroll)
+            if not (my.key != none)
+                s.anchor = s.cursor
+            if my.double
+                s.anchor = 0
+                s.cursor = v.length()
+            my.again = true
+        else if my.pressed == id and my.down
+            s.cursor = _letter_at(theme.font, shown0, 14.0, my.x - left + s.scroll)
+        let focused = my.focus == id and my.active
+        if focused and my.key != none
+            let k = my.key!
+            let a = min(s.cursor, s.anchor)
+            let b = max(s.cursor, s.anchor)
+            var used = true
+            my.blink = hardware.ticks()
+            if k.letter != ""
+                v = v.take(a) + k.letter + v.drop(b)
+                s.cursor = a + 1
+                s.anchor = s.cursor
+            else
+                let c = k.combo().replace("shift+", "")
+                match c
+                    "backspace" ->
+                        let from = if a < b then a else max(0, a - 1)
+                        v = v.take(from) + v.drop(b)
+                        s.cursor = from
+                        s.anchor = from
+                    "delete" ->
+                        v = v.take(a) + v.drop(if a < b then b else b + 1)
+                        s.cursor = a
+                        s.anchor = a
+                    "left" -> s.cursor = if a < b and not k.shift then a else max(0, s.cursor - 1)
+                    "right" -> s.cursor = if a < b and not k.shift then b else min(v.length(), s.cursor + 1)
+                    "ctrl+left" -> s.cursor = word_left(v, s.cursor)
+                    "ctrl+right" -> s.cursor = word_right(v, s.cursor)
+                    "home" -> s.cursor = 0
+                    "end" -> s.cursor = v.length()
+                    "ctrl+a" ->
+                        s.anchor = 0
+                        s.cursor = v.length()
+                    "ctrl+c" -> clipboard.value = v.slice(a, b)
+                    "ctrl+x" ->
+                        clipboard.value = v.slice(a, b)
+                        v = v.take(a) + v.drop(b)
+                        s.cursor = a
+                        s.anchor = a
+                    "ctrl+v" ->
+                        let p = clipboard.value.before("\n")
+                        v = v.take(a) + p + v.drop(b)
+                        s.cursor = a + p.length()
+                        s.anchor = s.cursor
+                    "enter" -> my.submitted = id
+                    else -> used = false
+                if c in ["left", "right", "home", "end", "ctrl+left", "ctrl+right"] and not k.shift
+                    s.anchor = s.cursor
+            if used
+                me.take_key()
+                my.again = true
+        my.c.round(x, y, w, h, 7.0, t.field)
+        my.c.outline(x, y, w, h, 7.0, if focused then t.accent else t.line, if focused then 1.6 else 1.0)
+        if icon != ""
+            theme.icon(my.c, icon, x + 10, y + (h - 16) // 2, 16, t.soft)
+        let shown = if secret then "•".repeat(v.length()) else v
+        let at = theme.font.width(shown.take(s.cursor), 14.0)
+        s.scroll = if theme.font.width(shown, 14.0) < room then 0.0 else clamp(s.scroll, at - room, at)
+        let old = my.c.clip(left - 1, y + 2, room + 2, h - 4)
+        let ty = y + (h - 17) // 2
+        if v == ""
+            my.c.text(theme.font, hint, float(left), ty, 14.0, t.faint)
+        if s.cursor != s.anchor and focused
+            let a = theme.font.width(shown.take(min(s.cursor, s.anchor)), 14.0)
+            let b = theme.font.width(shown.take(max(s.cursor, s.anchor)), 14.0)
+            my.c.fill(round(left + a - s.scroll), y + 6, round(b - a), h - 12, t.select)
+        my.c.text(theme.font, shown, left - s.scroll, ty, 14.0, t.text)
+        if focused and (hardware.ticks() - my.blink) % 1060 < 530
+            my.c.fill(round(left + at - s.scroll), y + 7, 2, h - 14, t.accent)
+        my.c.unclip(old)
+        return v
+    ## Selects the whole text of a field and starts writing in it.
+    func focus_field(id: text, length: int)
+        my.focus = id
+        my.fields[id] = FieldState(length, 0)
+        my.again = true
+
+    ## A part with more content than fits; returns how far it is scrolled.
+    func scroll(id: text, x: int, y: int, w: int, h: int, content: int) -> int
+        if id not in my.scrolls
+            my.scrolls[id] = ScrollState()
+        let s = my.scrolls[id]
+        let most = max(0, content - h)
+        if me.over(x, y, w, h) and my.wheel != 0
+            s.at -= my.wheel * 54
+            my.wheel = 0
+            my.again = true
+        s.at = clamp(s.at, 0, most)
+        if most > 0
+            let bar = max(28, h * h // content)
+            let top = y + 2 + (h - bar - 4) * s.at // most
+            let bx = x + w - 10
+            me.area(id, bx - 2, y, 12, h)
+            if my.pressed == id
+                if my.clicked
+                    s.grab = if my.y >= top and my.y < top + bar then my.y - top else bar // 2
+                if my.down
+                    s.at = clamp((my.y - s.grab - y - 2) * most // max(1, h - bar - 4), 0, most)
+            let on = me.over(bx - 2, y, 12, h) or my.pressed == id
+            my.c.round(bx + (if on then 0 else 2), y + 2 + (h - bar - 4) * s.at // most, if on then 8 else 5, bar, 4.0, canvas.alpha(theme.now.soft, if on then 200 else 110))
+        return s.at
+    func scroll_to(id: text, top: int, bottom: int, h: int)
+        if id not in my.scrolls
+            my.scrolls[id] = ScrollState()
+        let s = my.scrolls[id]
+        if top < s.at
+            s.at = top
+        else if bottom > s.at + h
+            s.at = bottom - h
+    ## A line in a list.
+    func row(id: text, x: int, y: int, w: int, h: int, chosen: bool = false) -> bool
+        let hit = me.area(id, x, y, w, h)
+        if chosen or me.over(x, y, w, h)
+            my.c.round(x, y, w, h, 6.0, if chosen then theme.now.select else canvas.alpha(theme.now.hover, 150))
+        return hit
+
+func _letter_at(f: canvas.Font, t: text, size: float, x: float) -> int
+    let n = f.fit(t, size, x)
+    if n < t.length() and f.width(t.take(n + 1), size) - x < x - f.width(t.take(n), size)
+        return n + 1
+    return n
+func _word(c: text) -> bool = c.is_letter() or c.is_digit() or c == "_"
+func word_left(t: text, from: int) -> int
+    var i = from
+    while i > 0 and not _word(t[i - 1])
+        i -= 1
+    while i > 0 and _word(t[i - 1])
+        i -= 1
+    return i
+func word_right(t: text, from: int) -> int
+    var i = from
+    while i < t.length() and not _word(t[i])
+        i += 1
+    while i < t.length() and _word(t[i])
+        i += 1
+    return i
+## Breaks text into lines that fit into a width.
+func wrap(f: canvas.Font, value: text, size: float, width: int) -> [text]
+    let out: [text] = []
+    for l in value.split("\n")
+        var line = ""
+        for w in l.split(" ")
+            let try_ = if line == "" then w else line + " " + w
+            if line != "" and f.width(try_, size) > width
+                out.add(line)
+                line = w
+            else
+                line = try_
+        out.add(line)
+    return out

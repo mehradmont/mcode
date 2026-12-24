@@ -27,23 +27,23 @@ static const u64 K5[80] = {0x428a2f98d728ae22ull,0x7137449123ef65cdull,0xb5c0fbc
 static void s512(u64 *h, const u8 *p) { u64 w[80], v[8]; for (int i = 0; i < 16; i++) w[i] = (u64)be32(p + i * 8) << 32 | be32(p + i * 8 + 4); for (int i = 16; i < 80; i++) w[i] = w[i - 16] + (ror64(w[i - 15], 1) ^ ror64(w[i - 15], 8) ^ w[i - 15] >> 7) + w[i - 7] + (ror64(w[i - 2], 19) ^ ror64(w[i - 2], 61) ^ w[i - 2] >> 6); memcpy(v, h, 64);
   for (int i = 0; i < 80; i++) { u64 a = v[7] + (ror64(v[4], 14) ^ ror64(v[4], 18) ^ ror64(v[4], 41)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K5[i] + w[i], b = (ror64(v[0], 28) ^ ror64(v[0], 34) ^ ror64(v[0], 39)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2])); v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + a; v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = a + b; } for (int i = 0; i < 8; i++) h[i] += v[i]; }
 
-/* kinds: 0 md5, 1 sha1, 2 sha256, 3 sha512 */
+/* kinds: 0 md5, 1 sha1, 2 sha256, 3 sha512, 4 sha384 */
 static int hash(int kind, const u8 *d, i64 n, u8 *out) {
-  u32 h[8]; u64 q[8]; int blk = kind == 3 ? 128 : 64, i;
+  u32 h[8]; u64 q[8]; int blk = kind >= 3 ? 128 : 64, i;
   static const u32 I2[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}, I1[5] = {0x67452301,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0};
   static const u64 I5[8] = {0x6a09e667f3bcc908ull,0xbb67ae8584caa73bull,0x3c6ef372fe94f82bull,0xa54ff53a5f1d36f1ull,0x510e527fade682d1ull,0x9b05688c2b3e6c1full,0x1f83d9abfb41bd6bull,0x5be0cd19137e2179ull};
-  if (kind == 2) memcpy(h, I2, 32); else if (kind == 3) memcpy(q, I5, 64); else memcpy(h, I1, 20);
+  if (kind == 2) memcpy(h, I2, 32); else if (kind == 3) memcpy(q, I5, 64); else if (kind == 4) { static const u64 I3[8] = {0xcbbb9d5dc1059ed8ull,0x629a292a367cd507ull,0x9159015a3070dd17ull,0x152fecd8f70e5939ull,0x67332667ffc00b31ull,0x8eb44a8768581511ull,0xdb0c2e0d64f98fa7ull,0x47b5481dbefa4fa4ull}; memcpy(q, I3, 64); } else memcpy(h, I1, 20);
 #define STEP(p) (kind == 0 ? m5(h, p) : kind == 1 ? s1(h, p) : kind == 2 ? s256(h, p) : s512(q, p))
   i64 at = 0; for (; at + blk <= n; at += blk) STEP(d + at);
-  u8 t[256]; memset(t, 0, sizeof t); i64 r = n - at; if (r) memcpy(t, d + at, r); t[r] = 0x80; int len = r + (kind == 3 ? 17 : 9) > blk ? blk * 2 : blk; u64 bits = (u64)n * 8;
+  u8 t[256]; memset(t, 0, sizeof t); i64 r = n - at; if (r) memcpy(t, d + at, r); t[r] = 0x80; int len = r + (kind >= 3 ? 17 : 9) > blk ? blk * 2 : blk; u64 bits = (u64)n * 8;
   if (kind == 0) memcpy(t + len - 8, &bits, 8); else { pb32(t + len - 8, bits >> 32); pb32(t + len - 4, (u32)bits); }
   STEP(t); if (len > blk) STEP(t + blk);
-  if (kind == 0) { memcpy(out, h, 16); return 16; } if (kind == 3) { for (i = 0; i < 8; i++) { pb32(out + i * 8, q[i] >> 32); pb32(out + i * 8 + 4, (u32)q[i]); } return 64; }
+  if (kind == 0) { memcpy(out, h, 16); return 16; } if (kind >= 3) { for (i = 0; i < 8; i++) { pb32(out + i * 8, q[i] >> 32); pb32(out + i * 8 + 4, (u32)q[i]); } return kind == 4 ? 48 : 64; }
   int w = kind == 1 ? 5 : 8; for (i = 0; i < w; i++) pb32(out + i * 4, h[i]); return w * 4;
 }
 mc_bytes *cr_hash(i64 kind, mc_bytes *b) { mc_bytes *r = mc_bytes_new(64); r->len = hash((int)kind, b->data, b->len, r->data); return r; }
 static int hmac(int kind, const u8 *k, i64 kn, const u8 *d, i64 n, u8 *out) {
-  int blk = kind == 3 ? 128 : 64; u8 kb[128]; memset(kb, 0, 128); if (kn > blk) hash(kind, k, kn, kb); else if (kn) memcpy(kb, k, kn); u8 *t = mc_alloc_atomic(blk + n + 1); for (int i = 0; i < blk; i++) t[i] = kb[i] ^ 0x36; if (n) memcpy(t + blk, d, n); u8 in[64]; int hl = hash(kind, t, blk + n, in); u8 o[256]; for (int i = 0; i < blk; i++) o[i] = kb[i] ^ 0x5c; memcpy(o + blk, in, hl); return hash(kind, o, blk + hl, out);
+  int blk = kind >= 3 ? 128 : 64; u8 kb[128]; memset(kb, 0, 128); if (kn > blk) hash(kind, k, kn, kb); else if (kn) memcpy(kb, k, kn); u8 *t = mc_alloc_atomic(blk + n + 1); for (int i = 0; i < blk; i++) t[i] = kb[i] ^ 0x36; if (n) memcpy(t + blk, d, n); u8 in[64]; int hl = hash(kind, t, blk + n, in); u8 o[256]; for (int i = 0; i < blk; i++) o[i] = kb[i] ^ 0x5c; memcpy(o + blk, in, hl); return hash(kind, o, blk + hl, out);
 }
 mc_bytes *cr_hmac(i64 kind, mc_bytes *k, mc_bytes *d) { mc_bytes *r = mc_bytes_new(64); r->len = hmac((int)kind, k->data, k->len, d->data, d->len, r->data); return r; }
 /* PBKDF2-HMAC-SHA256 with precomputed pads */
@@ -68,10 +68,10 @@ bool cr_same(mc_bytes *a, mc_bytes *b) { if (a->len != b->len) return false; u8 
 static u8 SB[256]; static u8 xt(u8 x) { return x << 1 ^ (x >> 7) * 0x1b; }
 static void sbox(void) { if (SB[0]) return; u8 p = 1, q = 1; do { p = p ^ xt(p); q ^= q << 1; q ^= q << 2; q ^= q << 4; if (q & 0x80) q ^= 9; u8 x = q ^ (u8)(q << 1 | q >> 7) ^ (u8)(q << 2 | q >> 6) ^ (u8)(q << 3 | q >> 5) ^ (u8)(q << 4 | q >> 4); SB[p] = x ^ 0x63; } while (p != 1); SB[0] = 0x63; }
 mc_bytes *cr_aes_ctr(mc_bytes *key, mc_bytes *iv, mc_bytes *d) {
-  if (key->len != 32 || iv->len != 16) mc_fail(NULL, "AES needs a key of 32 bytes and a nonce of 16 bytes"); sbox(); u8 k[240]; memcpy(k, key->data, 32); u8 rc = 1;
-  for (int i = 32; i < 240; i += 4) { u8 t[4]; memcpy(t, k + i - 4, 4); if (i % 32 == 0) { u8 a = t[0]; t[0] = SB[t[1]] ^ rc; t[1] = SB[t[2]]; t[2] = SB[t[3]]; t[3] = SB[a]; rc = xt(rc); } else if (i % 32 == 16) for (int j = 0; j < 4; j++) t[j] = SB[t[j]]; for (int j = 0; j < 4; j++) k[i + j] = k[i - 32 + j] ^ t[j]; }
+  int nk = (int)key->len, rounds = nk == 16 ? 10 : 14; if ((nk != 32 && nk != 16) || iv->len != 16) mc_fail(NULL, "AES needs a key of 16 or 32 bytes and a nonce of 16 bytes"); sbox(); u8 k[240]; memcpy(k, key->data, nk); u8 rc = 1;
+  for (int i = nk; i < 16 * (rounds + 1); i += 4) { u8 t[4]; memcpy(t, k + i - 4, 4); if (i % nk == 0) { u8 a = t[0]; t[0] = SB[t[1]] ^ rc; t[1] = SB[t[2]]; t[2] = SB[t[3]]; t[3] = SB[a]; rc = xt(rc); } else if (nk == 32 && i % 32 == 16) for (int j = 0; j < 4; j++) t[j] = SB[t[j]]; for (int j = 0; j < 4; j++) k[i + j] = k[i - nk + j] ^ t[j]; }
   mc_bytes *r = mc_bytes_new(d->len); u8 c[16]; memcpy(c, iv->data, 16);
-  for (i64 at = 0; at < d->len; at += 16) { u8 s[16], t[16]; for (int i = 0; i < 16; i++) s[i] = c[i] ^ k[i]; for (int rd = 1; rd <= 14; rd++) { for (int i = 0; i < 16; i++) t[i] = SB[s[(i + (i & 3) * 4) & 15]]; if (rd < 14) for (int i = 0; i < 16; i += 4) { u8 a = t[i], b = t[i + 1], e = t[i + 2], f = t[i + 3], x = a ^ b ^ e ^ f; s[i] = a ^ x ^ xt(a ^ b); s[i + 1] = b ^ x ^ xt(b ^ e); s[i + 2] = e ^ x ^ xt(e ^ f); s[i + 3] = f ^ x ^ xt(f ^ a); } else memcpy(s, t, 16); for (int i = 0; i < 16; i++) s[i] ^= k[rd * 16 + i]; }
+  for (i64 at = 0; at < d->len; at += 16) { u8 s[16], t[16]; for (int i = 0; i < 16; i++) s[i] = c[i] ^ k[i]; for (int rd = 1; rd <= rounds; rd++) { for (int i = 0; i < 16; i++) t[i] = SB[s[(i + (i & 3) * 4) & 15]]; if (rd < rounds) for (int i = 0; i < 16; i += 4) { u8 a = t[i], b = t[i + 1], e = t[i + 2], f = t[i + 3], x = a ^ b ^ e ^ f; s[i] = a ^ x ^ xt(a ^ b); s[i + 1] = b ^ x ^ xt(b ^ e); s[i + 2] = e ^ x ^ xt(e ^ f); s[i + 3] = f ^ x ^ xt(f ^ a); } else memcpy(s, t, 16); for (int i = 0; i < 16; i++) s[i] ^= k[rd * 16 + i]; }
     for (int i = 0; i < 16 && at + i < d->len; i++) r->data[at + i] = d->data[at + i] ^ s[i]; for (int i = 15; i >= 0 && !++c[i]; i--) {} }
   return r;
 }

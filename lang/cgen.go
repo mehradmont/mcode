@@ -1484,7 +1484,7 @@ func (g *gen) sub(f func()) string {
 func (g *gen) weight(n *Node) int {
 	w := 0
 	switch n.Op {
-	case OInt, OFloat, OText, OBool, OUnit, OOptNone, OBadX:
+	case OInt, OFloat, OText, OBool, OUnit, OOptNone, OBadX, OEmbed:
 		return 0
 	case OVar:
 		if n.V.Global && n.V.InFunc || g.boxed(n.V) {
@@ -1779,6 +1779,16 @@ func (g *gen) expr(n *Node) string {
 		return "((f64)" + g.expr(n.A[0]) + ")"
 	case OToText:
 		return g.str(n.A[0].T, g.expr(n.A[0]), false)
+	case OEmbed: // the file itself is read by the assembler
+		name := fmt.Sprintf("emb%d", n.I)
+		if !g.exts[name] {
+			sec := ".section .rodata"
+			if g.c.Windows {
+				sec = ".section .rdata,\\\"dr\\\""
+			}
+			g.proto1(name, fmt.Sprintf("extern const u8 %s[], %s_end[];\n__asm__(\"%s\\n.balign 16\\n.globl %s\\n%s: .incbin \\\"%s.bin\\\"\\n.globl %s_end\\n%s_end: .byte 0\\n.text\\n\");\nmc_bytes *mc_embedded(const u8*, const u8*);", name, name, sec, name, name, name, name, name))
+		}
+		return fmt.Sprintf("mc_embedded(%s, %s_end)", name, name)
 	case OToAny:
 		return g.toAny(n.A[0].T, g.expr(n.A[0]))
 	case OFromAny:

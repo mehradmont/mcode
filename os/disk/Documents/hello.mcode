@@ -1,0 +1,14 @@
+# A program in the language Mcode.
+# Build it on Windows with:  mcode build hello.mcode
+# and copy hello.exe to the folder Programs of this disk.
+
+type Visitor
+    name: text
+    visits = 0
+    func greet() -> text
+        my.visits += 1
+        return "Hello {my.name}, visit number {my.visits}"
+
+let v = Visitor(ask("What is your name? "))
+for i in 1..3
+    say v.greet()

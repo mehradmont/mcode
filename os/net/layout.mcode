@@ -1,0 +1,567 @@
+## Puts a page into lines: text, pictures, tables and forms with their places
+use canvas
+use "html"
+use "../ui/theme"
+
+type Look(size: float, bold: bool, mono: bool, soft: bool, link: text, pre: bool)
+type Text(x: int, y: int, w: int, h: int, value: text, look: Look)
+type Box(x: int, y: int, w: int, h: int, kind: text) # rule, quote, code, cell, dot
+type Picture(x: int, y: int, w: int, h: int, source: text, name: text, link: text)
+## Something to fill in: kind is "text", "secret", "check" or "button"
+type Field(x: int, y: int, w: int, h: int, kind: text, name: text, value: text, hint: text, form: int)
+type Form(action: text, post: bool, hidden_: [(text, text)])
+## Tells how large a picture is, or (0, 0) while that is unknown.
+type Page
+    texts: [Text] = []
+    boxes: [Box] = []
+    pictures: [Picture] = []
+    fields: [Field] = []
+    forms: [Form] = []
+    anchors: {text: int} = {}
+    unsure: {text} = {} # pictures whose size only shows when they arrive
+    height = 0
+    title: text = ""
+    rtl = false
+
+type _Word(value: text, look: Look, width: int, space: int, picture: text, name: text, high: int, field: Field?)
+let _widths: {text: int} = {}
+func _width(t: text, l: Look) -> int
+    let key = "{l.size}{l.bold}{l.mono}{t}"
+    if key not in _widths
+        if _widths.length() > 20000
+            _widths.clear()
+        _widths[key] = round(font_of(l).width(t, l.size))
+    return _widths[key]
+func font_of(l: Look) -> canvas.Font = if l.mono then theme.mono else if l.bold then theme.bold else theme.font
+
+let _hidden = {"script", "style", "head", "template", "svg", "math", "iframe", "object", "video", "audio", "canvas", "dialog", "map"}
+type Flow
+    page: Page
+    sizes: (text) -> (int, int)
+    zoom: float
+    x: int
+    width: int
+    y: int
+    rtl: bool = false
+    words: [_Word] = []
+    gap = 0 # wanted space before the next line
+    center = false
+    list = 0
+    numbers: [int] = []
+    form = -1
+    first = true
+    func _measure(k: float) -> float = k * my.zoom
+    func space(n: int)
+        me.flush()
+        if not my.first
+            my.gap = max(my.gap, round(n * my.zoom))
+    ## Puts the collected words into lines.
+    func flush()
+        if my.words.is_empty()
+            return
+        my.y += my.gap
+        my.gap = 0
+        my.first = false
+        let ws = my.words
+        my.words = []
+        let right = my.rtl or (my.page.rtl and not ws.any(w -> w.value != "" and not canvas.is_rtl(w.value))) or _mostly_rtl(ws)
+        var i = 0
+        while i < ws.length()
+            var n = i
+            var w = 0
+            while n < ws.length() and ws[n].value != "\n"
+                let more = ws[n].width + (if n > i then ws[n].space else 0)
+                if n > i and w + more > my.width and not ws[n].look.pre
+                    break
+                w += more
+                n += 1
+            let line = ws.slice(i, n)
+            var high = round(20 * my.zoom)
+            var biggest = 0.0
+            for k in line
+                biggest = max(biggest, k.look.size)
+                high = max(high, max(round(k.look.size * 1.55), k.high + (if k.high > 0 then 6 else 0)))
+            # all words of a line stand on the same height
+            let ground = if line.any(k -> k.field != none) then my.y + high // 2 + round(biggest * 0.36) else my.y + high - round(biggest * 0.53)
+            var x = my.x
+            if my.center
+                x += max(0, (my.width - w) // 2)
+            else if right
+                x += max(0, my.width - w)
+            let order = if right then _seen_order(line) else [n for n in 0..<line.length()]
+            for (j, at) in order.indexed()
+                let k = line[at]
+                if j > 0
+                    x += line[max(at, order[j - 1])].space # the space belongs to the later word
+                if k.field != none
+                    let f = k.field!
+                    my.page.fields.add(Field(x, my.y + (high - k.high) // 2, k.width, k.high, f.kind, f.name, f.value, f.hint, f.form))
+                else if k.picture != ""
+                    my.page.pictures.add(Picture(x, my.y + high - k.high - 3, k.width, k.high, k.picture, k.name, k.look.link))
+                else
+                    my.page.texts.add(Text(x, ground - round(k.look.size * (if k.look.mono then 1.02 else 0.97)), k.width, round(k.look.size * 1.5), if right then _turned(k.value) else k.value, k.look))
+                x += k.width
+            my.y += high
+            i = if n < ws.length() and ws[n].value == "\n" then n + 1 else max(n, i + 1)
+    func word(value: text, l: Look, spaced: bool)
+        my.words.add(_Word(value, l, _width(value, l), if spaced then round(l.size * 0.28) else 0, "", "", 0, none))
+    func write(t: text, l: Look)
+        if l.pre
+            for (i, line) in t.split("\n").indexed()
+                if i > 0
+                    my.words.add(_Word("\n", l, 0, 0, "", "", 0, none))
+                var rest = line.replace("\t", "    ")
+                while rest != ""
+                    let n = max(1, font_of(l).fit(rest, l.size, float(my.width)))
+                    me.word(rest.take(n), l, false)
+                    rest = rest.drop(n)
+                    if rest != ""
+                        my.words.add(_Word("\n", l, 0, 0, "", "", 0, none))
+            return
+        let lead = t != "" and t[0] in " \n\t\r"
+        let all = t.words()
+        if all.is_empty()
+            if lead and not my.words.is_empty()
+                _pending[0] = true
+            return
+        for (i, w) in all.indexed()
+            me.word(w, l, i > 0 or lead or _pending[0])
+            _pending[0] = false
+        _pending[0] = t[-1] in " \n\t\r"
+    func block(n: html.Node, l: Look, before: int, after: int)
+        me.space(before)
+        for k in n.kids
+            me.node(k, l)
+        me.space(after)
+    func inside(n: html.Node, l: Look, by_: int)
+        me.flush()
+        let w = my.width
+        let x = my.x
+        my.width = max(60, w - by_)
+        if not (my.rtl or my.page.rtl)
+            my.x += by_
+        for k in n.kids
+            me.node(k, l)
+        me.flush()
+        my.x = x
+        my.width = w
+    func node(n: html.Node, l0: Look)
+        var l = l0
+        if n.tag == ""
+            me.write(n.value, l)
+            return
+        if n.tag in _hidden or "hidden" in n.marks or n.get("aria-hidden") == "true" and n.tag != "a"
+            return
+        if _reader[0] and (n.tag in ["nav", "footer", "aside"] or n.get("role") in ["navigation", "banner", "search"] or "navbox" in n.get("class") or "dropdown" in n.get("class") or "portlet" in n.get("class") or "sidebar" in n.get("class") or "catlinks" in n.get("class"))
+            return
+        let style = n.get("style").replace(" ", "")
+        if "display:none" in style or "visibility:hidden" in style
+            return
+        let class = " " + n.get("class") + " "
+        if " sr-only " in class or "visually-hidden" in class or "mw-editsection" in class or "noprint" in class or "mw-jump-link" in class or "screen-reader" in class
+            return
+        let id = n.get("id")
+        if not _gone.is_empty() and (n.tag in _gone or (id != "" and "#" + id in _gone) or n.get("class").words().any(k -> "." + k in _gone or n.tag + "." + k in _gone))
+            return
+        if id != ""
+            my.page.anchors[id] = my.y
+        let old_rtl = my.rtl
+        let old_center = my.center
+        if "dir" in n.marks
+            my.rtl = n.get("dir") == "rtl"
+        if n.tag == "center" or n.get("align") == "center" or "text-align:center" in style
+            my.center = true
+        let z = my.zoom
+        match n.tag
+            "br" -> my.words.add(_Word("\n", l, 0, 0, "", "", 0, none))
+            "b", "strong", "th", "dt", "summary" ->
+                let b = Look(l.size, true, l.mono, l.soft, l.link, l.pre)
+                if n.is_block()
+                    me.block(n, b, 4, 2)
+                else
+                    for k in n.kids
+                        me.node(k, b)
+            "h1", "h2", "h3", "h4", "h5", "h6" ->
+                let size = [30.0, 24.0, 20.0, 17.0, 15.5, 15.0][int(n.tag[1]) - 1] * z
+                me.block(n, Look(size, true, false, false, l.link, false), if n.tag <= "h2" then 26 else 20, 10)
+            "a" ->
+                let to = n.get("href")
+                let k = if to == "" then l else Look(l.size, l.bold, l.mono, l.soft, to, l.pre)
+                if "name" in n.marks
+                    my.page.anchors[n.get("name")] = my.y
+                for c in n.kids
+                    me.node(c, k)
+            "p" -> me.block(n, l, 12, 12)
+            "small", "sub", "sup", "figcaption", "caption" ->
+                let k = Look(max(11.0, l.size * 0.84), l.bold, l.mono, true, l.link, l.pre)
+                if n.is_block()
+                    me.block(n, k, 4, 8)
+                else
+                    for c in n.kids
+                        me.node(c, k)
+            "code", "kbd", "samp", "tt" ->
+                let k = Look(l.size * 0.92, false, true, l.soft, l.link, l.pre)
+                for c in n.kids
+                    me.node(c, k)
+            "pre" ->
+                me.space(12)
+                my.y += my.gap + 10
+                my.gap = 0
+                my.first = false
+                let top = my.y - 10
+                let at = my.page.boxes.length()
+                let old = my.rtl
+                my.rtl = false
+                me.inside(n, Look(13.5 * z, false, true, false, l.link, true), 14)
+                my.rtl = old
+                my.y += 10
+                my.page.boxes.insert(at, Box(my.x, top, my.width, my.y - top, "code"))
+                me.space(12)
+            "blockquote" ->
+                me.space(12)
+                my.y += my.gap
+                my.gap = 0
+                let top = my.y
+                me.inside(n, l, 20)
+                my.page.boxes.add(Box(if my.rtl or my.page.rtl then my.x + my.width - 4 else my.x, top, 4, my.y - top, "quote"))
+                me.space(12)
+            "ul", "ol", "menu" ->
+                me.space(if my.list == 0 then 10 else 2)
+                my.list += 1
+                my.numbers.add(if n.tag == "ol" then n.get("start").to_int() or 1 else -1)
+                me.inside(n, l, round(26 * z))
+                my.numbers.pop()
+                my.list -= 1
+                me.space(if my.list == 0 then 10 else 2)
+            "li" ->
+                me.space(4)
+                my.y += my.gap
+                my.gap = 0
+                my.first = true
+                let top = my.y
+                let num = my.numbers.last() or -1
+                let right = my.rtl or my.page.rtl
+                let before = my.page.texts.length() + my.page.pictures.length()
+                for k in n.kids
+                    me.node(k, l)
+                me.flush()
+                if my.page.texts.length() + my.page.pictures.length() > before
+                    if num > 0
+                        my.numbers[-1] = num + 1
+                        let t = "{num}."
+                        let w = _width(t, l)
+                        my.page.texts.add(Text(if right then my.x + my.width + 6 else my.x - w - 7, top, w, 20, t, Look(l.size, false, false, true, "", false)))
+                    else
+                        my.page.boxes.add(Box(if right then my.x + my.width + 9 else my.x - 15, top + round(l.size * 0.62), 5, 5, "dot"))
+                my.first = false
+            "dd" ->
+                me.space(2)
+                me.inside(n, l, 24)
+            "hr" ->
+                me.space(12)
+                my.y += my.gap
+                my.gap = 0
+                my.page.boxes.add(Box(my.x, my.y, my.width, 1, "rule"))
+                my.y += 1
+                my.first = false
+                me.space(12)
+            "img" ->
+                var source = n.get("src")
+                if source == "" or source.starts_with("data:")
+                    source = if n.get("data-src") != "" then n.get("data-src") else n.get("srcset").trim().before(" ")
+                if source == "" or n.get("width") == "1" or n.get("height") == "1"
+                    return
+                let (rw, rh) = my.sizes(source)
+                var w = n.get("width").replace("px", "").to_int() or 0
+                var h = n.get("height").replace("px", "").to_int() or 0
+                if rw > 0 and rh > 0
+                    if w == 0 and h == 0
+                        w = rw
+                        h = rh
+                    else if h == 0
+                        h = rh * w // rw
+                    else if w == 0
+                        w = rw * h // rh
+                let known = w > 0 and h > 0
+                if not known
+                    my.page.unsure.add(source)
+                    w = 120
+                    h = 28
+                w = round(w * z)
+                h = round(h * z)
+                if w > my.width
+                    h = h * my.width // w
+                    w = my.width
+                my.words.add(_Word("", l, w, 5, source, n.get("alt"), h, none))
+            "table" -> me.table(n, l)
+            "form" ->
+                let hidden_: [(text, text)] = []
+                let found: [html.Node] = []
+                n.all({"input"}, found)
+                for k in found
+                    if k.get("type").lower() == "hidden"
+                        hidden_.add((k.get("name"), k.get("value")))
+                my.page.forms.add(Form(n.get("action"), n.get("method").lower() == "post", hidden_))
+                let old = my.form
+                my.form = my.page.forms.length() - 1
+                me.block(n, l, 8, 8)
+                my.form = old
+            "input", "button", "textarea", "select" -> me._field(n, l)
+            "span", "em", "i", "u", "font", "abbr", "cite", "time", "label", "noscript", "s", "del", "ins", "mark", "q", "var", "picture", "bdi", "bdo", "nobr", "wbr", "data", "dfn" ->
+                for k in n.kids
+                    me.node(k, l)
+            else ->
+                if n.is_block()
+                    me.space(0)
+                    for k in n.kids
+                        me.node(k, l)
+                    me.space(0)
+                else
+                    for k in n.kids
+                        me.node(k, l)
+        if n.is_block() or n.tag == "center"
+            me.flush()
+        my.rtl = old_rtl
+        my.center = old_center
+    func _field(n: html.Node, l: Look)
+        let kind = n.get("type").lower()
+        let name = n.get("name")
+        let z = my.zoom
+        if my.form < 0 and kind in ["checkbox", "radio"]
+            return # only scripts could use it
+        if kind == "hidden" or kind == "file" or kind == "image" and n.get("src") == ""
+            return
+        var f = Field(0, 0, 0, 0, "text", name, n.get("value"), n.get("placeholder"), my.form)
+        var w = round(min(my.width, clamp((n.get("size").to_int() or 24) * 9 + 24, 120, 420)) * z)
+        if n.tag == "button" or kind in ["submit", "button", "reset"]
+            let t = if n.tag == "button" then n.plain().words().join(" ") else if n.get("value") == "" then "Send" else n.get("value")
+            if t == "" and my.form < 0
+                return
+            f = Field(0, 0, 0, 0, "button", name, if t == "" then "Go" else t, "", my.form)
+            w = round(theme.font.width(f.value, 13.5)) + 30
+        else if kind in ["checkbox", "radio"]
+            f = Field(0, 0, 0, 0, "check", name, if n.get("value") == "" then "on" else n.get("value"), if "checked" in n.marks then "on" else "", my.form)
+            w = 22
+        else if n.tag == "select"
+            let options: [html.Node] = []
+            n.all({"option"}, options)
+            f = Field(0, 0, 0, 0, "text", name, if options.is_empty() then "" else options[0].get("value"), "", my.form)
+        else if n.tag == "textarea"
+            f = Field(0, 0, 0, 0, "text", name, n.plain(), n.get("placeholder"), my.form)
+        else if kind == "password"
+            f = Field(0, 0, 0, 0, "secret", name, "", n.get("placeholder"), my.form)
+        my.words.add(_Word("", l, min(w, my.width), 6, "", "", if f.kind == "check" then 22 else 34, f))
+    func table(n: html.Node, l: Look)
+        let rows: [html.Node] = []
+        func look(k: html.Node)
+            for c in k.kids
+                if c.tag == "tr"
+                    rows.add(c)
+                else if c.tag in ["tbody", "thead", "tfoot"]
+                    look(c)
+        look(n)
+        for c in n.kids
+            if c.tag == "caption"
+                me.node(c, l)
+        if rows.is_empty()
+            return
+        me.space(10)
+        let table: [[(html.Node, int)]] = []
+        var columns = 0
+        for r in rows
+            let cells: [(html.Node, int)] = []
+            var c = 0
+            for k in r.kids
+                if (k.tag == "td" or k.tag == "th") and "display:none" not in k.get("style").replace(" ", "")
+                    let span = clamp(k.get("colspan").to_int() or 1, 1, 50)
+                    cells.add((k, span))
+                    c += span
+            table.add(cells)
+            columns = max(columns, c)
+        if columns == 0
+            return
+        # how wide does every column want to be?
+        let want = list_of(columns, 24)
+        let need = list_of(columns, 24)
+        for cells in table.take(200)
+            var c = 0
+            for (k, span) in cells
+                if span == 1
+                    let (a, b) = me._wish(k, l)
+                    want[c] = max(want[c], min(a, 520))
+                    need[c] = max(need[c], min(b, 220))
+                c += span
+        let pad = 16
+        let room = my.width - columns * pad
+        let sum = want.sum()
+        var widths = want
+        if sum > room
+            let least = need.sum()
+            widths = if least >= room then need.map(v -> max(30, v * max(room, 30 * columns) // max(1, least))) else [need[i] + (want[i] - need[i]) * (room - least) // max(1, sum - least) for i in 0..<columns]
+        my.y += my.gap
+        my.gap = 0
+        let framed = columns > 1 and rows.length() > 1 and table.map(c -> c.length()).max()! > 1 and n.get("role") != "presentation" and n.length() < 60000
+        let right = my.rtl or my.page.rtl
+        let total = widths.sum() + columns * pad
+        let ox = my.x
+        for cells in table
+            var x = if right then ox + my.width else ox
+            var c = 0
+            let top = my.y
+            var bottom = top
+            for (k, span) in cells
+                let w = widths.slice(c, c + span).sum() + (span - 1) * pad
+                c += span
+                if right
+                    x -= w + pad
+                let f = Flow(my.page, my.sizes, my.zoom, x + pad // 2, max(20, w), top + (if framed then 5 else 2))
+                f.rtl = my.rtl
+                f.form = my.form
+                f.center = k.get("align") == "center"
+                let old = _pending[0]
+                _pending[0] = false
+                for kid in k.kids
+                    f.node(kid, if k.tag == "th" then Look(l.size, true, l.mono, l.soft, l.link, false) else l)
+                f.flush()
+                _pending[0] = old
+                bottom = max(bottom, f.y + (if framed then 5 else 2))
+                if not right
+                    x += w + pad
+            if bottom > top + 4
+                my.y = bottom
+                if framed
+                    my.page.boxes.add(Box(if right then ox + my.width - total else ox, bottom, total, 1, "rule"))
+                    my.y += 1
+        my.first = false
+        me.space(10)
+    func _wish(n: html.Node, l: Look) -> (int, int)
+        var most = 0
+        var word = 0
+        func look(k: html.Node, line: int) -> int
+            var w = line
+            if k.tag == ""
+                for t in k.value.words()
+                    let a = _width(t, l)
+                    word = max(word, a)
+                    w += a + 5
+                    if w > 700
+                        most = max(most, w)
+                        return w
+                most = max(most, w)
+                return w
+            if k.tag == "img"
+                let i = min((k.get("width").to_int() or 60), 300)
+                word = max(word, i)
+                most = max(most, w + i)
+                return w + i
+            if k.tag in ["input", "textarea", "select"]
+                word = max(word, 160)
+                most = max(most, w + 220)
+                return w + 220
+            if k.tag == "button"
+                word = max(word, 70)
+                most = max(most, w + 90)
+                return w + 90
+            if k.tag in _hidden
+                return w
+            if k.is_block() or k.tag == "br"
+                w = 0
+            for c in k.kids
+                w = look(c, w)
+            return if k.is_block() then 0 else w
+        look(n, 0)
+        return (most + 4, word + 2)
+let _pending = [false]
+## Brackets that stand alone in a line from right to left open to the other side.
+func _turned(t: text) -> text
+    if t.chars().any(c -> c.is_letter() or c.is_digit())
+        return t
+    return t.chars().map(c -> _pairs.get(c) or c).join("")
+let _pairs = {"(": ")", ")": "(", "[": "]", "]": "[", "«": "»", "»": "«"}
+func _mostly_rtl(ws: [_Word]) -> bool
+    for w in ws
+        for c in w.value.chars()
+            let k = c.code()
+            if k >= 0x590 and k < 0x8ff
+                return true
+            if c.is_letter()
+                return false
+    return false
+## In a line that is read from the right, words of other languages keep their own order.
+## Returns the positions of the words from left to right.
+func _seen_order(line: [_Word]) -> [int]
+    let out: [int] = []
+    var run: [int] = []
+    func flush_run()
+        for (i, r) in run.indexed()
+            out.insert(i, r)
+        run = []
+    for (n, w) in line.indexed()
+        if w.value != "" and w.value.chars().any(c -> c.is_letter() and c.code() < 0x590)
+            run.add(n)
+        else
+            flush_run()
+            out.insert(0, n)
+    flush_run()
+    return out
+
+## What the page itself hides with its styles: ".menu", "#ad", "nav.small"
+let _gone: {text} = {}
+let _reader = [true] # leave out menus and side parts
+func _read_styles(root: html.Node)
+    _gone.clear()
+    let found: [html.Node] = []
+    root.all({"style"}, found)
+    for s in found
+        var depth = 0 # rules inside of @media only hold for some screens
+        var head = ""
+        for part in s.value.split("\{")
+            let ends = part.split("}")
+            if depth == 1 and "@" not in head and "display:none" in ends[0].replace(" ", "")
+                for k in head.split(",")
+                    let one = k.trim()
+                    if one != "" and not one.chars().any(c -> c in " :>+~[*")
+                        _gone.add(one)
+            depth = max(0, depth - (ends.length() - 1)) + 1
+            head = ends[-1]
+            if "*/" in head
+                head = head.after("*/")
+    for k in ["body", "html", "p", "div", "main", "article"]
+        _gone.remove(k)
+
+## Finds the part of a page with its real content.
+func main_part(root: html.Node) -> html.Node
+    let found: [html.Node] = []
+    root.all({"main", "article"}, found)
+    let all = root.length()
+    var best: html.Node? = none
+    for f in found
+        if f.length() > 400 and f.length() * 5 > all and (best == none or f.length() > best!.length())
+            best = f
+    return best or root
+func make(root: html.Node, whole: bool, width: int, zoom: float, sizes: (text) -> (int, int)) -> Page
+    let p = Page()
+    p.rtl = root.get("dir") == "rtl"
+    let titles: [html.Node] = []
+    root.all({"title"}, titles)
+    p.title = if titles.is_empty() then "" else titles[0].plain().words().join(" ")
+    let side = max(16, (width - 860) // 2)
+    let f = Flow(p, sizes, zoom, side, width - 2 * side, 22)
+    f.rtl = p.rtl
+    _pending[0] = false
+    _read_styles(root)
+    let from = if whole then root else main_part(root)
+    _reader[0] = not whole and from != root
+    for k in from.kids
+        f.node(k, Look(15.5 * zoom, false, false, false, "", false))
+    f.flush()
+    p.height = f.y + 60
+    return p
+## Plain text as a page.
+func plain(t: text, width: int, zoom: float) -> Page
+    let p = Page()
+    let f = Flow(p, _ -> (0, 0), zoom, 20, width - 40, 18)
+    f.write(t.replace("\r", ""), Look(13.5 * zoom, false, true, false, "", true))
+    f.flush()
+    p.height = f.y + 40
+    return p

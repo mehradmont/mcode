@@ -1,0 +1,594 @@
+## A window for commands
+use hardware
+use canvas
+use time
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../system/storage"
+use "../system/console"
+use "../system/settings"
+use "../drivers/pci"
+use "../drivers/input"
+use "calculator"
+use "about"
+use "../net/net"
+use "../net/web"
+
+## A program that was started from a terminal.
+interface Job
+    func running() -> bool
+    func stop()
+    func code() -> int
+
+type Command(name: text, how: text, about: text, run: (Terminal, [text], text) -> text)
+let commands: [Command] = []
+## Starts a program file; set by the kernel: path, arguments, console, folder.
+let start_program: [(text, [text], console.Console, text) -> Job?] = []
+
+type Terminal
+    folder: text
+    out: console.Console
+    line = ""
+    at = 0
+    past: [text] = []
+    past_at = 0
+    job: Job? = none
+    script: [text] = [] # commands that still have to run
+    size = 13.5
+    window: shell.Window? = none
+    waits: (() -> text?)? = none # a command that takes time gives its text here
+    func title() -> text = if my.job != none then (if my.out.title != "" then my.out.title else "Terminal - running") else "Terminal - " + my.folder
+    func tile() -> text = "terminal"
+    func closing() -> bool
+        if my.job != none
+            my.job!.stop()
+        return true
+    func tick() -> bool
+        if my.waits != none
+            let f = my.waits!
+            var r: text? = none
+            try
+                r = f()
+            catch e
+                r = "\e[91m{e.message}\e[0m"
+            if r != none
+                my.waits = none
+                if r! != ""
+                    my.out.say(r!)
+        if my.job != none and not my.job!.running()
+            let c = my.job!.code()
+            if my.out.lines[-1] != ""
+                my.out.write("\n")
+            if c != 0
+                my.out.say("\e[91mthe program ended with code {c}\e[0m")
+            my.job = none
+            my.out.waiting.clear()
+        if my.job == none and my.waits == none and not my.script.is_empty()
+            me.execute(my.script.remove_at(0))
+        if my.out.changed
+            my.out.changed = false
+            return true
+        return false
+    func _busy() -> bool = my.job != none or my.waits != none
+    func execute(line: text)
+        my.out.say("\e[96m{my.folder}\e[93m > \e[0m{line}")
+        if line.trim() == ""
+            return
+        if my.past.is_empty() or my.past[-1] != line
+            my.past.add(line)
+        my.past_at = my.past.length()
+        try
+            var t = ""
+            for part in split(line, "|")
+                let words = words_of(part)
+                if words.is_empty()
+                    fail "a command is missing next to '|'"
+                var to = ""
+                var add = false
+                let i = words.find_index(w -> w == ">" or w == ">>")
+                if i != none
+                    if i! + 1 >= words.length()
+                        fail "the name of a file is missing after '>'"
+                    to = storage.join(my.folder, words[i! + 1])
+                    add = words[i!] == ">>"
+                    words.resize(i!, "")
+                t = me._run(words, t)
+                if to != ""
+                    storage.write_text(to, (if add and storage.exists(to) then storage.read_text(to) else "") + t + "\n")
+                    t = ""
+            if t != ""
+                my.out.say(t)
+        catch e
+            my.out.say("\e[91m{e.message}\e[0m")
+    func _run(words: [text], given: text) -> text
+        let name = words[0].lower()
+        let c = commands.find_where(c -> name in c.name.split(" "))
+        if c != none
+            return c!.run(me, words.drop(1), given)
+        # a program: here, in /Programs, with or without its ending
+        for p in [storage.join(my.folder, words[0]), "/Programs/" + words[0]]
+            for e in ["", ".exe", ".sh"]
+                let f = p + e
+                if storage.exists(f) and not storage.is_folder(f)
+                    if storage.ending(f) == ".exe" and not start_program.is_empty()
+                        my.out.title = storage.name_of(f)
+                        my.job = start_program[0](f, words.drop(1), my.out, my.folder)
+                        return ""
+                    if storage.ending(f) == ".sh"
+                        my.script = storage.read_text(f).lines().filter(l -> l.trim() != "" and not l.starts_with("#")) + my.script
+                        return ""
+        fail "'{words[0]}' is not a command or a program; type 'help'"
+    func _complete()
+        let words = my.line.take(my.at).split(" ")
+        let last = words[-1]
+        var hits: [text] = []
+        if words.length() == 1
+            hits = [n for c in commands for n in c.name.split(" ").take(1) if n.starts_with(last.lower())]
+        let dir = if "/" in last then last.take(last.find_last("/")! + 1) else ""
+        let name = last.drop(dir.length()).lower()
+        try
+            for i in storage.list(storage.join(my.folder, dir))
+                if i.name.lower().starts_with(name)
+                    hits.add(dir + (if " " in i.name then "\"" + i.name + "\"" else i.name) + (if i.folder then "/" else ""))
+        catch e
+            pass
+        if hits.length() == 1
+            let new = hits[0] + (if hits[0].ends_with("/") then "" else " ")
+            my.line = my.line.take(my.at - last.length()) + new + my.line.drop(my.at)
+            my.at += new.length() - last.length()
+        else if hits.length() > 1
+            var same = hits[0]
+            for h in hits
+                while not h.lower().starts_with(same.lower())
+                    same = same.take(same.length() - 1)
+            if same.length() > last.length()
+                my.line = my.line.take(my.at - last.length()) + same + my.line.drop(my.at)
+                my.at += same.length() - last.length()
+            else
+                my.out.say(hits.join("   "))
+    func _key(u: ui.Ui)
+        let k = u.key!
+        let c = k.combo().replace("shift+", "")
+        u.blink = hardware.ticks()
+        if my.job != none and my.out.raw and c != "ctrl+c"
+            my.out.keys.add(k)
+            u.take_key()
+            return
+        if k.letter != ""
+            my.line = my.line.take(my.at) + k.letter + my.line.drop(my.at)
+            my.at += 1
+        else
+            match c
+                "enter" ->
+                    let l = my.line
+                    my.line = ""
+                    my.at = 0
+                    if my.job != none
+                        my.out.write(l + "\n")
+                        my.out.waiting.add(l + "\n")
+                    else if my.waits == none
+                        me.execute(l)
+                "backspace" ->
+                    if my.at > 0
+                        my.line = my.line.take(my.at - 1) + my.line.drop(my.at)
+                        my.at -= 1
+                "ctrl+backspace" ->
+                    let a = ui.word_left(my.line, my.at)
+                    my.line = my.line.take(a) + my.line.drop(my.at)
+                    my.at = a
+                "delete" -> my.line = my.line.take(my.at) + my.line.drop(my.at + 1)
+                "left" -> my.at = max(0, my.at - 1)
+                "right" -> my.at = min(my.line.length(), my.at + 1)
+                "ctrl+left" -> my.at = ui.word_left(my.line, my.at)
+                "ctrl+right" -> my.at = ui.word_right(my.line, my.at)
+                "home" -> my.at = 0
+                "end" -> my.at = my.line.length()
+                "up", "down" ->
+                    if not my.past.is_empty()
+                        my.past_at = clamp(my.past_at + (if c == "up" then -1 else 1), 0, my.past.length())
+                        my.line = if my.past_at < my.past.length() then my.past[my.past_at] else ""
+                        my.at = my.line.length()
+                "tab" -> me._complete()
+                "ctrl+l" -> my.out.clear()
+                "ctrl+c" ->
+                    if my.job != none
+                        my.job!.stop()
+                        my.out.say("^C")
+                    else if my.waits != none
+                        my.waits = none
+                        my.out.say("^C")
+                    else
+                        my.out.say("\e[96m{my.folder}\e[93m > \e[0m{my.line}^C")
+                        my.line = ""
+                        my.at = 0
+                    my.script.clear()
+                "ctrl+d" -> my.out.ended = true
+                "ctrl+v" ->
+                    let p = ui.clipboard.value.trim().before("\n")
+                    my.line = my.line.take(my.at) + p + my.line.drop(my.at)
+                    my.at += p.length()
+                "ctrl+=" -> my.size = min(26.0, my.size + 1)
+                "ctrl+-" -> my.size = max(9.0, my.size - 1)
+                else -> return
+        u.take_key()
+        u.change()
+        u.scroll_to("out", 1000000, 1000000, 0)
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if u.key != none
+            me._key(u)
+        let back = if t.dark then 0xff0b101a else 0xff10182a
+        u.c.fill(0, 0, u.width, u.height, back)
+        let f = theme.mono
+        let cw = f.width("0", my.size)
+        let lh = round(my.size * 1.5)
+        let columns = max(20, int((u.width - 30) / cw))
+        my.out.width = columns
+        # long lines are broken at the edge
+        let rows: [(text, int)] = [] # text, color at its start
+        let from = max(0, my.out.lines.length() - 800)
+        for i in from..<my.out.lines.length()
+            if i == my.out.lines.length() - 1 and my.out.lines[i] == "" and not me._busy()
+                break
+            _break(my.out.lines[i], columns, rows)
+        let prompt = if my.job != none then "" else if my.waits != none then "" else my.folder + " > "
+        let height = (rows.length() + 1) * lh + 20
+        let near = "out" not in u.scrolls or u.scrolls["out"].at >= my._height - my._view - lh * 2
+        if near
+            u.scroll_to("out", height, height, u.height)
+        let shift = u.scroll("out", 0, 0, u.width, u.height, height)
+        my._height = height
+        my._view = u.height
+        for r in max(0, shift // lh - 1)..<min(rows.length(), (shift + u.height) // lh + 1)
+            _paint(u.c, rows[r].0, rows[r].1, 12, 10 + r * lh - shift, my.size)
+        var x = 12.0
+        var y = 10 + rows.length() * lh - shift
+        if my.job != none and not rows.is_empty() # input continues the last line
+            y -= lh
+            x += plain(rows[-1].0).length() * cw
+        if prompt != ""
+            u.c.text(f, my.folder, x, y, my.size, 0xff5ad1cc)
+            x += my.folder.length() * cw
+            u.c.text(f, " > ", x, y, my.size, 0xfff0a830)
+            x += 3 * cw
+        if my.waits == none
+            u.c.text(f, my.line, x, y, my.size, 0xffe6ecf6)
+            if u.active and (hardware.ticks() - u.blink) % 1060 < 530
+                u.c.fill(round(x + my.at * cw), y + 1, 2, lh - 3, 0xfff0a830)
+        u.focus = "terminal"
+    _height = 0
+    _view = 0
+
+let _palette = [0xff5d6d88, 0xffff7b72, 0xff6bd08f, 0xfff0a830, 0xff6aa8ff, 0xffd08bf0, 0xff5ad1cc, 0xffe6ecf6]
+func plain(t: text) -> text
+    if "\e" not in t
+        return t
+    var out = ""
+    for p in t.split("\e[")
+        out += if out == "" and not t.starts_with("\e") then p else _after_code(p).1
+    return out
+## What a color code means, and the text after it.
+func _after_code(p: text) -> (int, text)
+    var n = 0
+    while n < p.length() and not p[n].is_letter()
+        n += 1
+    if n >= p.length()
+        return (-1, p)
+    var color = -1
+    if p[n] == "m"
+        for k in p.take(n).split(";")
+            let v = k.to_int() or 0
+            if v == 0 or v == 39
+                color = 0xffc9d4e6
+            else if v >= 30 and v <= 37
+                color = _palette[v - 30]
+            else if v >= 90 and v <= 97
+                color = _palette[v - 90]
+    return (color, p.drop(n + 1))
+func _paint(c: canvas.Canvas, t: text, start: int, x: int, y: int, size: float)
+    var color = start
+    var at = float(x)
+    for (i, p) in t.split("\e[").indexed()
+        var s = p
+        if i > 0
+            let (k, rest) = _after_code(p)
+            s = rest
+            if k != -1
+                color = k
+        if s != ""
+            at = c.text(theme.mono, s, at, y, size, color)
+func _break(l: text, columns: int, out: [(text, int)])
+    var color = 0xffc9d4e6
+    if l.length() <= columns
+        out.add((l, color))
+        return
+    var line = ""
+    var n = 0
+    for (i, p) in l.split("\e[").indexed()
+        var s = p
+        if i > 0
+            let (k, rest) = _after_code(p)
+            line += "\e[" + p.take(p.length() - rest.length())
+            s = rest
+            if k != -1
+                color = k
+        while n + s.length() > columns
+            out.add((line + s.take(columns - n), 0xffc9d4e6))
+            s = s.drop(columns - n)
+            line = "\e[{_code(color)}m"
+            n = 0
+        line += s
+        n += s.length()
+    out.add((line, 0xffc9d4e6))
+func _code(color: int) -> int
+    let i = _palette.index_of(color)
+    return if i < 0 then 0 else 90 + i
+
+## Splits a line into words; quotes keep words together.
+func words_of(line: text) -> [text]
+    let out: [text] = []
+    var word = ""
+    var open_ = ""
+    var some = false
+    for c in line.chars()
+        if open_ != ""
+            if c == open_
+                open_ = ""
+            else
+                word += c
+        else if c == "\"" or c == "'"
+            open_ = c
+            some = true
+        else if c == " "
+            if word != "" or some
+                out.add(word)
+            word = ""
+            some = false
+        else
+            word += c
+    if word != "" or some
+        out.add(word)
+    return out
+func split(line: text, mark: text) -> [text]
+    let out: [text] = []
+    var part = ""
+    var open_ = ""
+    for c in line.chars()
+        if open_ != ""
+            open_ = if c == open_ then "" else open_
+            part += c
+        else if c == mark
+            out.add(part)
+            part = ""
+        else
+            if c == "\"" or c == "'"
+                open_ = c
+            part += c
+    out.add(part)
+    return out
+
+func add(name: text, how: text, about: text, run: (Terminal, [text], text) -> text) = commands.add(Command(name, how, about, run))
+func _need(a: [text], n: int, how: text)
+    if a.length() < n
+        fail "write: {how}"
+## The text that a command works on: files, or what came through '|'.
+func _source(t: Terminal, files: [text], given: text) -> text = if files.is_empty() then given else files.map(f -> storage.read_text(storage.join(t.folder, f))).join("\n")
+func _ls(t: Terminal, a: [text], g: text) -> text
+    let long = "-l" in a or "/w" in a
+    let f = a.filter(x -> not x.starts_with("-"))
+    let p = storage.join(t.folder, if f.is_empty() then "." else f[0])
+    let items = storage.list(p)
+    if long
+        return items.map(i -> "{i.when():<17} {(if i.folder then "folder" else storage.size_text(i.size)):>10}  " + _name(i)).join("\n")
+    if items.is_empty()
+        return "\e[90mempty\e[0m"
+    let w = items.map(i -> i.name.length()).max()! + 3
+    let per = max(1, 84 // w)
+    var out = ""
+    for (n, i) in items.indexed()
+        out += _name(i) + " ".repeat(if (n + 1) % per == 0 then 0 else w - i.name.length()) + (if (n + 1) % per == 0 and n + 1 < items.length() then "\n" else "")
+    return out
+func _name(i: storage.Item) -> text = if i.folder then "\e[94m{i.name}\e[0m" else if storage.ending(i.name) == ".exe" then "\e[92m{i.name}\e[0m" else i.name
+func _cd(t: Terminal, a: [text], g: text) -> text
+    let p = storage.join(t.folder, if a.is_empty() then "/" else a[0])
+    if not storage.is_folder(p)
+        fail "'{p}' is not a folder"
+    t.folder = p
+    return ""
+func _rm(t: Terminal, a: [text], g: text) -> text
+    let files = a.filter(x -> not x.starts_with("-"))
+    _need(files, 1, "rm file ... (-r for folders)")
+    for f in files
+        let p = storage.join(t.folder, f)
+        if storage.is_folder(p) and "-r" not in a and "-rf" not in a
+            fail "'{f}' is a folder; use rm -r to delete it with everything in it"
+        storage.remove(p)
+    return ""
+func _cp(t: Terminal, a: [text], move: bool) -> text
+    _need(a, 2, "{if move then "mv" else "cp"} from to")
+    var to = storage.join(t.folder, a[-1])
+    for f in a.take(a.length() - 1)
+        let p = storage.join(t.folder, f)
+        let q = if storage.is_folder(to) then storage.join(to, storage.name_of(p)) else to
+        if move
+            storage.move(p, q)
+        else
+            storage.copy(p, q)
+    return ""
+func _tree(p: text, before: text, depth: int) -> text
+    var out = ""
+    if depth > 5
+        return out
+    let items = storage.list(p).filter(i -> i.path != "/Disks")
+    for (n, i) in items.indexed()
+        let last = n == items.length() - 1
+        out += before + (if last then "└─ " else "├─ ") + _name(i) + "\n"
+        if i.folder
+            out += _tree(i.path, before + (if last then "   " else "│  "), depth + 1)
+    return out
+func _find(p: text, what: text, out: [text])
+    for i in storage.list(p)
+        if what in i.name.lower()
+            out.add(i.path)
+        if i.folder and i.path != "/Disks"
+            _find(i.path, what, out)
+func _info(t: Terminal, a: [text], g: text) -> text
+    let up = hardware.ticks() // 1000
+    let art = ["        ▲        ", "   ◢■■■■■■■◣   ", "   ■■     ■■   ", " ◀ ■   ●   ■ ▶ ", "   ■■     ■■   ", "   ◥■■■■■■■◤   ", "        ▼        "]
+    let facts = ["\e[96mMcode OS {about.version}\e[0m", "Processor   {hardware.processor_name()}", "Memory      {storage.size_text(hardware.memory_used())} of {storage.size_text(hardware.memory_total())}", "Screen      {hardware.screen_width()} x {hardware.screen_height()}", "Disk        {storage.size_text(storage.free_space())} free of {storage.size_text(storage.total_space())}", "Running     {up // 3600} h {up // 60 % 60} min {up % 60} s", "Language    Mcode"]
+    return facts.join("\n")
+func _hex(b: bytes) -> text
+    var out = ""
+    for i in 0..<min(b.length(), 512) by 16
+        let part = b.slice(i, min(i + 16, b.length()))
+        out += "\e[90m{i:06x}\e[0m  " + part.to_list().map(v -> "{v:02x}").join(" ").pad_right(48) + "  " + part.to_list().map(v -> if v >= 32 and v < 127 then char(v) else ".").join("") + "\n"
+    return out.trim_end()
+
+add("help", "help", "Shows all commands", (t, a, g) -> commands.map(c -> "\e[96m{c.how:<26}\e[0m {c.about}").join("\n") + "\n\nPrograms (.exe) start with their name. Use | to pass text on, > file to store it.")
+add("ls dir", "ls [-l] [folder]", "Lists a folder", (t, a, g) -> _ls(t, a, g))
+add("cd", "cd folder", "Goes to a folder", (t, a, g) -> _cd(t, a, g))
+add("cat type", "cat file ...", "Shows files", (t, a, g) -> _source(t, a, g))
+add("echo", "echo text", "Writes text", (t, a, g) -> a.join(" "))
+add("mkdir md", "mkdir folder", "Makes a folder", (t, a, g) -> _each_path(t, a, "mkdir folder", p -> storage.create_folder(p)))
+add("touch", "touch file", "Makes an empty file", (t, a, g) -> _each_path(t, a, "touch file", p -> storage.open(p, true)))
+add("rm del", "rm [-r] file ...", "Deletes for good", (t, a, g) -> _rm(t, a, g))
+add("cp copy", "cp from to", "Copies", (t, a, g) -> _cp(t, a, false))
+add("mv move ren", "mv from to", "Moves or renames", (t, a, g) -> _cp(t, a, true))
+add("tree", "tree [folder]", "Shows folders as a tree", (t, a, g) -> _tree(storage.join(t.folder, if a.is_empty() then "." else a[0]), "", 0).trim_end())
+add("find", "find name", "Looks for files", (t, a, g) -> _found(t, a))
+add("grep", "grep word [file]", "Lines with a word", (t, a, g) -> _grep(t, a, g))
+add("sort", "sort [file]", "Sorts lines", (t, a, g) -> _source(t, a, g).lines().sort().join("\n"))
+add("head", "head [file]", "The first 10 lines", (t, a, g) -> _source(t, a, g).lines().take(10).join("\n"))
+add("tail", "tail [file]", "The last 10 lines", (t, a, g) -> _last(_source(t, a, g).lines()))
+add("wc", "wc [file]", "Counts lines, words, letters", (t, a, g) -> _count(_source(t, a, g)))
+add("hex", "hex file", "Shows bytes", (t, a, g) -> _hex(storage.read(storage.join(t.folder, if a.is_empty() then "" else a[0]))))
+add("edit", "edit file", "Opens the editor", (t, a, g) -> _each_path(t, a, "edit file", p -> shell.open_file_as[0](p)))
+add("open", "open file", "Opens a file with its app", (t, a, g) -> _each_path(t, a, "open file", p -> shell.open_file(p)))
+add("calc", "calc 2 * (3 + 4)", "Calculates", (t, a, g) -> calculator.calculate(a.join(" ")))
+add("date", "date", "Date and time", (t, a, g) -> time.now().add(minutes: settings.now.time_offset).format("dddd, d MMMM yyyy  HH:mm:ss"))
+add("info", "info", "About this computer", (t, a, g) -> _info(t, a, g))
+add("lspci", "lspci", "Devices", (t, a, g) -> pci.devices.map(d -> "{d.bus:02x}:{d.slot:02x}.{d.part}  {d.name()}  {d.what()}").join("\n"))
+add("log", "log", "Messages of the kernel", (t, a, g) -> hardware.log_text().trim_end())
+add("history", "history", "Earlier commands", (t, a, g) -> t.past.join("\n"))
+add("clear cls", "clear", "Empties the window", (t, a, g) -> _clear(t))
+add("exit", "exit", "Closes the terminal", (t, a, g) -> _exit(t))
+add("reboot", "reboot", "Restarts the computer", (t, a, g) -> _power("restart"))
+add("shutdown", "shutdown", "Turns the computer off", (t, a, g) -> _power("off"))
+func _each_path(t: Terminal, a: [text], how: text, f: func(text)) -> text
+    _need(a, 1, how)
+    for x in a
+        f(storage.join(t.folder, x))
+    return ""
+func _found(t: Terminal, a: [text]) -> text
+    _need(a, 1, "find name")
+    let out: [text] = []
+    _find(t.folder, a[0].lower(), out)
+    return if out.is_empty() then "nothing found" else out.join("\n")
+func _grep(t: Terminal, a: [text], g: text) -> text
+    _need(a, 1, "grep word [file]")
+    let w = a[0].lower()
+    return _source(t, a.drop(1), g).lines().filter(l -> w in l.lower()).join("\n")
+func _last(l: [text]) -> text = l.drop(max(0, l.length() - 10)).join("\n")
+func _count(t: text) -> text = "{t.lines().length()} lines, {t.words().length()} words, {t.length()} letters"
+func _clear(t: Terminal) -> text
+    t.out.clear()
+    return ""
+func _exit(t: Terminal) -> text
+    shell.close(t.window!)
+    return ""
+func _power(what: text) -> text
+    shell.power(what)
+    return ""
+
+func open(folder: text = "/Documents", first: text = "") -> Terminal
+    let t = Terminal(folder, console.Console())
+    if first == ""
+        t.out.say("\e[96mMcode OS\e[0m - type \e[93mhelp\e[0m for all commands")
+    else
+        t.script.add(first)
+    let w = shell.open(t, 760, 460)
+    w.least_width = 320
+    t.window = w
+    return t
+
+# ------------------------------------------------ the network
+func _online() -> net.State
+    if net.state.is_empty()
+        fail "this computer has no network card that Mcode OS knows"
+    if not net.state[0].ready
+        fail "there is no connection yet"
+    return net.state[0]
+func _ip(t: Terminal, a: [text], g: text) -> text
+    let s = _online()
+    let h = s.hardware_address
+    return "address   {net.address_text(s.address)}\nmask      {net.address_text(s.mask)}\nrouter    {net.address_text(s.router)}\nnames     {net.address_text(s.names)}\ncard      {[ "{h[i]:02x}" for i in 0..5].join(":")}\nreceived  {storage.size_text(s.received)}, sent {storage.size_text(s.sent)}"
+func _nslookup(t: Terminal, a: [text], g: text) -> text
+    _need(a, 1, "nslookup example.com")
+    _online()
+    let l = net.lookup(a[0])
+    t.waits = () -> if not l.done then none else if l.address == 0 then "\e[91mthere is no address for {a[0]}\e[0m" else "{a[0]} has the address {net.address_text(l.address)}"
+    return ""
+type Pinging
+    out: console.Console
+    name: text
+    found: net.Lookup
+    ping: net.Ping? = none
+    sent = 0
+    seen = 0
+    at = 0
+    func step() -> text?
+        if not my.found.done
+            return none
+        if my.found.address == 0
+            return "\e[91mthere is no address for {my.name}\e[0m"
+        if my.ping == none
+            my.ping = net.ping(my.found.address)
+            my.out.say("Asking {my.name} ({net.address_text(my.found.address)})")
+        let p = my.ping!
+        if p.answers > my.seen
+            my.seen = p.answers
+            my.out.say("answer {my.seen}: {p.last} ms")
+        if my.seen >= 4 or (my.sent >= 4 and hardware.ticks() - my.at > 2000)
+            return "{my.sent} sent, {my.seen} answered"
+        if my.sent < 4 and hardware.ticks() - my.at > (if my.sent == my.seen then 500 else 2000)
+            my.sent += 1
+            my.at = hardware.ticks()
+            p.send(my.sent)
+        return none
+func _ping(t: Terminal, a: [text], g: text) -> text
+    _need(a, 1, "ping example.com")
+    _online()
+    let p = Pinging(t.out, a[0], net.lookup(a[0]))
+    t.waits = () -> p.step()
+    return ""
+func _fetch(t: Terminal, a: [text], g: text) -> text
+    _need(a, 1, "fetch https://example.com/file.txt [file]")
+    _online()
+    let f = web.fetch(a[0])
+    if f == none
+        fail "'{a[0]}' is not an address"
+    let to = if a.length() > 1 then storage.join(t.folder, a[1]) else ""
+    t.waits = () -> _fetched(f!, to)
+    return ""
+func _fetched(f: web.Fetch, to: text) -> text?
+    f.tick()
+    if not f.done
+        return none
+    if f.problem == "unsafe"
+        return "\e[91mthe connection is not safe: {f.warning}\e[0m"
+    if f.problem != ""
+        return "\e[91m{f.problem}\e[0m"
+    if to != ""
+        storage.write(to, f.body)
+        return "{f.status}: saved {storage.size_text(f.body.length())} in {to}"
+    return f.to_text().trim()
+func _pause(t: Terminal, a: [text], g: text) -> text
+    let end = hardware.ticks() + round((a.get(0) or "1").to_float() or 1.0) * 1000
+    t.waits = () -> if hardware.ticks() >= end then "" else none
+    return ""
+add("wait sleep", "wait 2", "Waits some seconds", _pause)
+add("ip ifconfig ipconfig", "ip", "Shows the network connection", _ip)
+add("ping", "ping name", "Asks whether a computer is there", _ping)
+add("nslookup", "nslookup name", "Finds the address of a name", _nslookup)
+add("fetch curl wget", "fetch address [file]", "Loads something from the web", _fetch)

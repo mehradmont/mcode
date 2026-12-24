@@ -32,3 +32,10 @@ In the compiler and in Mcode Studio
   Go 1.27                        BSD                      Go.txt
   CodeMirror 6 and Lezer         MIT                      CodeMirror.txt
   Vazirmatn, JetBrains Mono      SIL Open Font License    font-*.txt
+
+In Mcode OS (folder os, and every disk that is built from it)
+  Inter, JetBrains Mono, Vazirmatn
+                                 SIL Open Font License    font-*.txt (smaller: rare letters were left out)
+  Lucide icons                   ISC                      icons-Lucide.txt
+  Certificate authorities        MPL 2.0                  the list of Mozilla, https://wiki.mozilla.org/CA
+  Boehm-Demers-Weiser GC, stb_truetype, mingw-w64 and GCC runtimes: as above

@@ -1,0 +1,792 @@
+## Drawing for Windows programs (what they know as GDI)
+use binary
+use canvas
+use "process"
+use "../ui/theme"
+
+func color(c: int) -> int = 0xff000000 | (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff)
+func back_color(c: int) -> int = (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff)
+
+type Tool
+    kind: text # pen, brush, font, bitmap, region
+    color: int = 0
+    width: int = 1
+    style: int = 0 # pen: 5 = none; brush: 1 = none, 2 = hatched, 3 = pattern
+    pattern: Tool? = none
+    size: float = 13.0
+    bold: bool = false
+    mono: bool = false
+    under: bool = false
+    struck: bool = false
+    source: bytes = zero_bytes(0) # the font as the program described it
+    canvas: canvas.Canvas? = none
+    bits: int = 0 # where the pixels lie in the memory of the program
+    stride: int = 0
+    depth: int = 32
+    down: bool = false # the first line is the top one
+    masks: [int] = [0xff0000, 0xff00, 0xff]
+    colors: bytes = zero_bytes(0)
+    box: [int] = [0, 0, 0, 0]
+    fixed: bool = false
+
+type Surface
+    id: int
+    canvas: canvas.Canvas
+    window: int = 0
+    text = 0
+    back = 0xffffff
+    mode = 2
+    align = 0
+    place = (0, 0)
+    view = (0, 0)
+    org = (0, 0)
+    pen: int = 0x107
+    brush: int = 0x100
+    font: int = 0x10d
+    bitmap: int = 0
+    clip: [int] = []
+    pen_color = 0
+    brush_color = 0xffffff
+    saved: [Surface] = []
+
+let _system_colors = [0xc8c8c8, 0x000000, 0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0, 0xb4b4b4, 0xfcf7f4, 0xababab, 0xd77800, 0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d, 0, 0, 0xffffff, 0x696969, 0xe3e3e3, 0, 0xe1ffff, 0, 0xcc6600]
+func make_stock() -> {int: Tool}
+    let t: {int: Tool} = {}
+    for (i, c) in [0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0].indexed()
+        t[0x100 + i] = Tool("brush", c, fixed: true)
+    t[0x105] = Tool("brush", 0, 1, 1, fixed: true)
+    t[0x106] = Tool("pen", 0xffffff, fixed: true)
+    t[0x107] = Tool("pen", 0, fixed: true)
+    t[0x108] = Tool("pen", 0, 1, 5, fixed: true)
+    for i in 10..17
+        t[0x100 + i] = Tool("font", mono: i == 10 or i == 11 or i == 16, fixed: true)
+    t[0x112] = Tool("brush", 0xffffff, 1, 100, fixed: true)
+    t[0x113] = Tool("pen", 0, 1, 100, fixed: true)
+    return t
+
+type Drawing
+    process: process.Process
+    tools: {int: Tool} = make_stock()
+    surfaces: {int: Surface} = {}
+    next = 0x20000
+    window_canvas: (int) -> canvas.Canvas?
+    changed: (int) -> int # a window was drawn on
+    _measuring: canvas.Canvas = canvas.new(4, 4)
+    # games send picture after picture of the same size: their memory is used again
+    _bytes: bytes = zero_bytes(0)
+    _picture: canvas.Canvas = canvas.new(1, 1)
+
+    func add(t: Tool) -> int
+        my.next += 4
+        my.tools[my.next] = t
+        return my.next
+    func brush(h: int) -> Tool?
+        if h > 0 and h <= _system_colors.length()
+            return Tool("brush", _system_colors[h - 1])
+        let t = my.tools.get(h)
+        return if t == none or t!.kind != "brush" then none else t
+    func font(h: int) -> Tool = my.tools.get(h) or my.tools[0x10d]
+    func letters(f: Tool) -> canvas.Font = if f.mono then theme.mono else if f.bold then theme.bold else theme.font
+    func surface_for(window: int) -> Surface
+        my.next += 4
+        let c = if window == 0 then none else my.window_canvas(window)
+        let s = Surface(my.next, c or my._measuring)
+        s.window = window
+        my.surfaces[s.id] = s
+        return s
+    ## Bitmaps in the memory of the program: fetch before use, store after a change.
+    func pull(t: Tool)
+        if t.bits != 0
+            let b = my.process.space.read(t.bits, t.stride * t.canvas!.height)
+            if b != none
+                t.canvas!.unpack(b!, t.stride, t.depth, t.masks[0], t.masks[1], t.masks[2], t.colors, not t.down)
+    func push(t: Tool)
+        if t.bits != 0
+            let b = zero_bytes(t.stride * t.canvas!.height)
+            t.canvas!.pack(b, t.stride, t.depth, not t.down)
+            my.process.space.write(t.bits, b)
+    func on(s: Surface, f: (canvas.Canvas, int, int) -> int)
+        if s.window != 0
+            let now = my.window_canvas(s.window)
+            if now != none
+                s.canvas = now!
+        let t = my.tools.get(s.bitmap)
+        if t != none
+            my.pull(t!)
+        let c = s.canvas
+        let ox = s.view.0 - s.org.0
+        let oy = s.view.1 - s.org.1
+        let old = c.clip(0, 0, c.width, c.height)
+        if not s.clip.is_empty()
+            c.clip(s.clip[0], s.clip[1], s.clip[2] - s.clip[0], s.clip[3] - s.clip[1])
+        f(c, ox, oy)
+        c.unclip(old)
+        if t != none
+            my.push(t!)
+        if s.window != 0
+            my.changed(s.window)
+    func rect(at: int) -> [int]
+        func n(i: int) -> int
+            let v = my.process.get(at + i * 4, 4)
+            return if v > 0x7fffffff then v - 0x100000000 else v
+        return [n(0), n(1), n(2), n(3)]
+    func put_rect(at: int, r: [int])
+        for (i, v) in r.indexed()
+            my.process.put(at + i * 4, v, 4)
+    func _brush_color(s: Surface, t: Tool) -> int = color(if t.style == 100 then s.brush_color else t.color)
+    func paint(s: Surface, c: canvas.Canvas, x: int, y: int, w: int, h: int, t: Tool)
+        if t.style == 1
+            return
+        if t.style == 3 and t.pattern != none and t.pattern!.canvas != none
+            let p = t.pattern!.canvas!
+            let old = c.clip(x, y, w, h)
+            for j in 0..(h // p.height)
+                for i in 0..(w // p.width)
+                    c.copy_part(p, 0, 0, p.width, p.height, x + i * p.width, y + j * p.height)
+            c.unclip(old)
+            return
+        c.fill(x, y, w, h, me._brush_color(s, t))
+    ## Reads the description of a picture: size, form and list of colors.
+    func describe(at: int) -> Tool
+        let p = my.process
+        let head = p.get(at, 4)
+        let t = Tool("bitmap")
+        if head == 12
+            t.box = [p.get(at + 4, 2), p.get(at + 6, 2), 0, 0]
+            t.depth = p.get(at + 10, 2)
+        else
+            let h = p.get(at + 8, 4)
+            let high = if h > 0x7fffffff then h - 0x100000000 else h
+            t.box = [p.get(at + 4, 4), abs(high), 0, 0]
+            t.down = high < 0
+            t.depth = p.get(at + 14, 2)
+        let how = if head == 12 then 0 else p.get(at + 16, 4)
+        if how == 3
+            t.masks = [p.get(at + 40, 4), p.get(at + 44, 4), p.get(at + 48, 4)]
+        else if t.depth == 16
+            t.masks = [0x7c00, 0x3e0, 0x1f]
+        if t.depth <= 8
+            let used = if head == 12 then 0 else p.get(at + 32, 4)
+            let n = if used == 0 or used > 256 then 1 << t.depth else used
+            t.colors = p.space.read(at + head, n * 4) or zero_bytes(1024)
+        t.stride = (t.box[0] * t.depth + 31 & ~31) // 8
+        return t
+
+    func call(number: int, at: int) -> int
+        let p = my.process
+        func a(i: int) -> int = p.get(at + i * 8)
+        match number
+            150 -> # a surface: 0 of a window, 1 only in memory
+                if a(0) == 0
+                    return me.surface_for(a(1)).id
+                let s = me.surface_for(0)
+                s.canvas = canvas.new(1, 1)
+                return s.id
+            151 ->
+                my.surfaces.remove(a(0))
+                return 1
+            152 -> return me._new_tool(a(0), a(1), a(2), a(3), a(4))
+            153 ->
+                let s = my.surfaces.get(a(0))
+                let t = my.tools.get(a(1))
+                if s == none or t == none
+                    return 0
+                let k = s!
+                var old = 0
+                match t!.kind
+                    "pen" ->
+                        old = k.pen
+                        k.pen = a(1)
+                    "brush" ->
+                        old = k.brush
+                        k.brush = a(1)
+                    "font" ->
+                        old = k.font
+                        k.font = a(1)
+                    "bitmap" ->
+                        old = if k.bitmap == 0 then 0x1ff else k.bitmap
+                        k.bitmap = a(1)
+                        k.canvas = t!.canvas!
+                    "region" ->
+                        k.clip = t!.box
+                        old = 1
+                    else ->
+                        # the first bitmap of a surface in memory
+                        old = k.bitmap
+                        k.bitmap = 0
+                        k.canvas = canvas.new(1, 1)
+                return old
+            154 ->
+                let t = my.tools.get(a(0))
+                if t != none and not t!.fixed
+                    if t!.bits != 0
+                        let r = p.region(t!.bits)
+                        if r != none
+                            p.release(r!)
+                    my.tools.remove(a(0))
+                return 1
+            167 -> return me._info(a(0), a(1), a(2), a(3))
+            162 -> return me._read_dib(a(0), a(3), a(4))
+            161 -> return me._draw_dib(at)
+            else -> pass
+        let s = my.surfaces.get(a(0))
+        if s == none
+            return 0
+        return me._draw(number, s!, at)
+    func _new_tool(kind: int, x: int, y: int, z: int, w: int) -> int
+        let p = my.process
+        match kind
+            1 -> return me.add(Tool("pen", x & 0xffffff, max(1, y & 0xffff), z & 0xff))
+            2 ->
+                let t = Tool("brush", x & 0xffffff, 1, y & 0xff)
+                if t.style == 3
+                    t.pattern = my.tools.get(z)
+                return me.add(t)
+            3 ->
+                let h = p.get(x, 4)
+                let high = if h > 0x7fffffff then h - 0x100000000 else h
+                let t = Tool("font")
+                t.source = p.space.read(x, 92) or zero_bytes(92)
+                t.size = if high == 0 then 13.0 else if high < 0 then float(-high) else high / 1.33
+                t.bold = p.get(x + 16, 4) >= 600
+                t.under = p.get(x + 21, 1) != 0
+                t.struck = p.get(x + 22, 1) != 0
+                let name = p.space.wide_text(x + 28, 32).lower()
+                t.mono = p.get(x + 27, 1) & 3 == 1 or "consol" in name or "courier" in name or "mono" in name or name in ["terminal", "fixedsys", "lucida console"]
+                return me.add(t)
+            4 ->
+                let t = Tool("bitmap")
+                t.canvas = canvas.new(clamp(x & 0xffffffff, 1, 8192), clamp(y & 0xffffffff, 1, 8192), 0xff000000)
+                if w != 0
+                    let d = z & 0xffff
+                    let line = (t.canvas!.width * d + 15 & ~15) // 8
+                    let b = p.space.read(w, line * t.canvas!.height)
+                    if b != none
+                        t.canvas!.unpack(b!, line, d, 0xff0000, 0xff00, 0xff, bytes([0, 0, 0, 0, 255, 255, 255, 0]), false)
+                return me.add(t)
+            5 ->
+                let t = me.describe(p.get(w + 8))
+                t.canvas = canvas.new(clamp(t.box[0], 1, 8192), clamp(t.box[1], 1, 8192), 0xff000000)
+                t.bits = p.get(w)
+                return me.add(t)
+            6 ->
+                let t = Tool("region")
+                t.box = [x, y, z, w]
+                return me.add(t)
+            else -> return 0x100 + (x & 0xff)
+    func _info(h: int, what: int, room: int, into: int) -> int
+        let p = my.process
+        let s = my.surfaces.get(h)
+        match what
+            1 -> return if s == none then 0 else s!.window
+            2 -> return if s == none then 0 else if room == 6 then s!.font else if room == 7 then s!.bitmap else if room == 2 then s!.brush else s!.pen
+            3 ->
+                if s != none
+                    return 3
+                let k = my.tools.get(h)
+                return if k == none then 0 else {"pen": 1, "brush": 2, "font": 6, "bitmap": 7, "region": 8}.get(k!.kind) or 0
+            else -> pass
+        let t = my.tools.get(h)
+        if t == none
+            return 0
+        let k = t!
+        match k.kind
+            "bitmap" ->
+                let b = zero_bytes(104)
+                let c = k.canvas!
+                b.set_number(4, c.width, 4)
+                b.set_number(8, c.height, 4)
+                b.set_number(12, if k.bits != 0 then k.stride else c.width * 4, 4)
+                b.set_number(16, 1, 2)
+                b.set_number(18, k.depth, 2)
+                b.set_number(24, k.bits, 8)
+                b.set_number(32, 40, 4)
+                b.set_number(36, c.width, 4)
+                b.set_number(40, if k.down then -c.height else c.height, 4)
+                b.set_number(44, 1, 2)
+                b.set_number(46, k.depth, 2)
+                let n = if room >= 104 and k.bits != 0 then 104 else 32
+                if into != 0
+                    p.write(into, b.slice(0, min(n, room)))
+                return n
+            "font" ->
+                if into != 0
+                    let b = if k.source.length() == 92 then k.source.slice(0) else zero_bytes(92)
+                    b.set_number(0, -round(k.size), 4)
+                    p.write(into, b.slice(0, min(92, room)))
+                return 92
+            else ->
+                if into != 0
+                    p.put(into, k.style & 3, 4)
+                    p.put(into + (if k.kind == "pen" then 12 else 4), k.color, 4)
+                return 16
+    func _read_dib(h: int, into: int, about: int) -> int
+        let t = my.tools.get(h)
+        if t == none or t!.canvas == none
+            return 0
+        let c = t!.canvas!
+        me.pull(t!)
+        let p = my.process
+        let depth = p.get(about + 14, 2)
+        if into == 0 or depth == 0
+            p.put(about + 4, c.width, 4)
+            p.put(about + 8, c.height, 4)
+            p.put(about + 12, 1, 2)
+            p.put(about + 14, 32, 2)
+            p.put(about + 16, 0, 4)
+            p.put(about + 20, c.width * c.height * 4, 4)
+            return c.height
+        let stride = (c.width * depth + 31 & ~31) // 8
+        let b = zero_bytes(stride * c.height)
+        c.pack(b, stride, depth, p.get(about + 8, 4) < 0x80000000)
+        p.write(into, b)
+        return c.height
+    ## A picture from the memory of the program is drawn: surface, x, y, w, h, sx, sy, sw, sh, pixels, description, bitmap
+    func _draw_dib(at: int) -> int
+        let p = my.process
+        func a(i: int) -> int = p.get(at + i * 8)
+        let t = me.describe(a(10))
+        if t.box[0] < 1 or t.box[1] < 1 or t.box[0] > 16384 or t.box[1] > 16384
+            return 0
+        let size = t.stride * t.box[1]
+        if my._bytes.length() != size
+            my._bytes = zero_bytes(size)
+        if not p.space.read_into(a(9), my._bytes, 0, size)
+            return 0
+        if my._picture.width != t.box[0] or my._picture.height != t.box[1]
+            my._picture = canvas.new(t.box[0], t.box[1])
+        let c = my._picture
+        c.unpack(my._bytes, t.stride, t.depth, t.masks[0], t.masks[1], t.masks[2], t.colors, not t.down)
+        if a(0) == 0
+            let to = my.tools.get(a(11))
+            if to != none and to!.canvas != none
+                to!.canvas!.copy_part(c, 0, 0, c.width, c.height, 0, 0)
+                me.push(to!)
+            return 1
+        let s = my.surfaces.get(a(0))
+        if s == none
+            return 0
+        let sw = a(7)
+        let sh = a(8)
+        let sx = a(5)
+        let sy = if t.down then a(6) else t.box[1] - a(6) - sh
+        let (x, y, w, h) = (a(1), a(2), a(3), a(4))
+        me.on(s!, (to, ox, oy) -> me._stretch(to, c, x + ox, y + oy, w, h, sx, sy, sw, sh))
+        return 1
+    func _stretch(to: canvas.Canvas, c: canvas.Canvas, x: int, y: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int) -> int
+        if w == sw and h == sh
+            to.copy_part(c, sx, sy, w, h, x, y)
+        else if w > 0 and h > 0 and sw > 0 and sh > 0
+            var part = c
+            if sx != 0 or sy != 0 or sw != c.width or sh != c.height
+                part = canvas.new(sw, sh, 0xff000000)
+                part.copy_part(c, sx, sy, sw, sh, 0, 0)
+            to.draw_scaled(part, float(x), float(y), float(w), float(h))
+        else if w < 0 or h < 0
+            # turned around
+            let whole = canvas.new(sw, sh, 0xff000000)
+            for j in 0..<sh
+                for i in 0..<sw
+                    whole.dot(i, j, c.pixel(sx + (if w < 0 then sw - 1 - i else i), sy + (if h < 0 then sh - 1 - j else j)))
+            to.draw_scaled(whole, float(if w < 0 then x + w else x), float(if h < 0 then y + h else y), float(abs(w)), float(abs(h)))
+        return 0
+    func width(f: Tool, t: text) -> int = round(me.letters(f).width(t, f.size))
+    func line_height(f: Tool) -> int = round(f.size * 1.33)
+    ## Writes one line; y is the top of the line.
+    func write(s: Surface, c: canvas.Canvas, x: int, y: int, t: text)
+        let f = me.font(s.font)
+        let w = me.width(f, t)
+        if s.mode == 2
+            c.fill(x, y, w, me.line_height(f), color(s.back))
+        c.text(me.letters(f), t, float(x), y + round(f.size * 0.06), f.size, color(s.text))
+        if f.under
+            c.fill(x, y + round(f.size * 1.14), w, max(1, round(f.size / 14)), color(s.text))
+        if f.struck
+            c.fill(x, y + round(f.size * 0.68), w, max(1, round(f.size / 14)), color(s.text))
+    func _points(at: int, n: int) -> [(int, int)]
+        let b = my.process.space.read(at, n * 8) or zero_bytes(n * 8)
+        func v(i: int) -> int
+            let k = b.u32(i * 4)
+            return if k > 0x7fffffff then k - 0x100000000 else k
+        return [(v(i * 2), v(i * 2 + 1)) for i in 0..<n]
+    func _draw(number: int, s: Surface, at: int) -> int
+        let p = my.process
+        func a(i: int) -> int = p.get(at + i * 8)
+        match number
+            155 -> return me._setting(s, a(1), a(2))
+            156 ->
+                let r = me.rect(a(1))
+                let b = me.brush(a(2))
+                if b != none
+                    me.on(s, (c, ox, oy) -> me._fill(s, c, r[0] + ox, r[1] + oy, r[2] - r[0], r[3] - r[1], b!))
+            157 -> me._shape(s, a(1), a(2), a(3), a(4), a(5))
+            158 ->
+                let n = a(4) & 0xffffffff
+                let words = if n == 0 then zero_bytes(0) else (p.space.read(a(3), n * 2) or zero_bytes(0))
+                let t = from_wide(words)
+                let f = me.font(s.font)
+                let w = me.width(f, t)
+                var x = a(1)
+                var y = a(2)
+                if s.align & 1 != 0
+                    x = s.place.0
+                    y = s.place.1
+                    s.place = (x + w, y)
+                x -= if s.align & 6 == 6 then w // 2 else if s.align & 2 != 0 then w else 0
+                y -= if s.align & 24 == 24 then round(f.size * 1.03) else if s.align & 8 != 0 then me.line_height(f) else 0
+                let box = if a(6) != 0 then me.rect(a(6)) else []
+                let how = a(5)
+                me.on(s, (c, ox, oy) -> me._write_in(s, c, x + ox, y + oy, t, box, how, ox, oy))
+            159 ->
+                let t = from_wide(p.space.read(a(1), (a(2) & 0xffffffff) * 2) or zero_bytes(0))
+                let f = me.font(s.font)
+                p.put(a(3), me.width(f, t), 4)
+                p.put(a(3) + 4, me.line_height(f), 4)
+                if a(5) != 0
+                    p.put(a(5), me.letters(f).fit(t, f.size, float(a(4))), 4)
+            160 -> me._blit(s, at)
+            163 ->
+                let x = a(1)
+                let y = a(2)
+                if a(3) == -1 or a(3) == 0xffffffff
+                    return back_color(s.canvas.pixel(x, y))
+                let k = color(a(3))
+                me.on(s, (c, ox, oy) -> me._dot(c, x + ox, y + oy, k))
+            164 ->
+                let f = me.font(s.font)
+                p.put(a(1), me.line_height(f), 4)
+                p.put(a(1) + 4, round(f.size * 1.05), 4)
+                p.put(a(1) + 8, max(1, round(me.letters(f).width("x", f.size))), 4)
+                p.put(a(1) + 12, if f.bold then 700 else 400, 4)
+            165 ->
+                match a(1)
+                    0 ->
+                        let r = me.rect(a(2))
+                        s.clip = if s.clip.is_empty() then r else [max(r[0], s.clip[0]), max(r[1], s.clip[1]), min(r[2], s.clip[2]), min(r[3], s.clip[3])]
+                    1 -> s.clip = []
+                    2 -> s.clip = (my.tools.get(a(2)) or Tool("region")).box
+                    else -> me.put_rect(a(2), if s.clip.is_empty() then [0, 0, s.canvas.width, s.canvas.height] else s.clip)
+            168 -> return me._paragraph(s, a(1), a(2) & 0xffffffff, a(3), a(4) & 0xffffffff)
+            else -> return 0
+        return 1
+    func _fill(s: Surface, c: canvas.Canvas, x: int, y: int, w: int, h: int, b: Tool) -> int
+        me.paint(s, c, x, y, w, h, b)
+        return 0
+    func _dot(c: canvas.Canvas, x: int, y: int, k: int) -> int
+        c.dot(x, y, k)
+        return 0
+    func _write_in(s: Surface, c: canvas.Canvas, x: int, y: int, t: text, box: [int], how: int, ox: int, oy: int) -> int
+        if not box.is_empty()
+            if how & 2 != 0
+                c.fill(box[0] + ox, box[1] + oy, box[2] - box[0], box[3] - box[1], color(s.back))
+            if how & 4 != 0
+                let old = c.clip(box[0] + ox, box[1] + oy, box[2] - box[0], box[3] - box[1])
+                me.write(s, c, x, y, t)
+                c.unclip(old)
+                return 0
+        if t != ""
+            me.write(s, c, x, y, t)
+        return 0
+    func _setting(s: Surface, what: int, v: int) -> int
+        let set = what < 256
+        func pair(v: int) -> (int, int)
+            let x = v & 0xffffffff
+            let y = v >> 32 & 0xffffffff
+            return (if x > 0x7fffffff then x - 0x100000000 else x, if y > 0x7fffffff then y - 0x100000000 else y)
+        func pack(k: (int, int)) -> int = (k.0 & 0xffffffff) | (k.1 & 0xffffffff) << 32
+        var old = 0
+        match what & 255
+            1 ->
+                old = s.text
+                if set
+                    s.text = v & 0xffffff
+            2 ->
+                old = s.back
+                if set
+                    s.back = v & 0xffffff
+            3 ->
+                old = s.mode
+                if set
+                    s.mode = v
+            4 ->
+                old = s.align
+                if set
+                    s.align = v
+            7 ->
+                old = pack(s.place)
+                if set
+                    s.place = pair(v)
+            8 ->
+                old = pack(s.view)
+                if set
+                    s.view = pair(v)
+            9 ->
+                old = pack(s.org)
+                if set
+                    s.org = pair(v)
+            10 ->
+                let k = Surface(0, s.canvas, s.window, s.text, s.back, s.mode, s.align, s.place, s.view, s.org, s.pen, s.brush, s.font, s.bitmap, s.clip.copy(), s.pen_color, s.brush_color)
+                s.saved.add(k)
+                return s.saved.length()
+            11 ->
+                let n = if v < 0 then s.saved.length() + v else v - 1
+                if n < 0 or n >= s.saved.length()
+                    return 0
+                let k = s.saved[n]
+                s.saved.resize(n, k)
+                s.text = k.text
+                s.back = k.back
+                s.mode = k.mode
+                s.align = k.align
+                s.place = k.place
+                s.view = k.view
+                s.org = k.org
+                s.pen = k.pen
+                s.brush = k.brush
+                s.font = k.font
+                s.bitmap = k.bitmap
+                s.clip = k.clip
+                s.canvas = k.canvas
+                return 1
+            12 ->
+                old = s.pen_color
+                s.pen_color = v & 0xffffff
+            13 ->
+                old = s.brush_color
+                s.brush_color = v & 0xffffff
+            else -> old = 1
+        return old
+    func _shape(s: Surface, kind: int, x: int, y: int, z: int, w: int)
+        let pen = my.tools.get(s.pen) or Tool("pen")
+        let brush = me.brush(s.brush) or Tool("brush", 0, 1, 1)
+        let ink = color(if pen.style == 100 then s.pen_color else pen.color)
+        let has_pen = pen.style != 5
+        let thick = float(pen.width)
+        match kind
+            4 ->
+                let from = s.place
+                s.place = (x, y)
+                if has_pen
+                    me.on(s, (c, ox, oy) -> me._line(c, from.0 + ox, from.1 + oy, x + ox, y + oy, pen.width, ink))
+            5, 6, 13 ->
+                let ps = me._points(x, y & 0xffff)
+                me.on(s, (c, ox, oy) -> me._poly(s, c, if kind == 13 then _curve(ps) else ps, kind == 5, brush, ink, has_pen, pen.width, ox, oy))
+            else ->
+                let r = me.rect(x)
+                let rw = r[2] - r[0]
+                let rh = r[3] - r[1]
+                match kind
+                    1, 3 ->
+                        let round_ = if kind == 3 then (y & 0xffff) / 2 else 0.0
+                        me.on(s, (c, ox, oy) -> me._box(s, c, r[0] + ox, r[1] + oy, rw, rh, round_, brush, ink, has_pen, thick))
+                    2 -> me.on(s, (c, ox, oy) -> me._oval(s, c, r[0] + ox, r[1] + oy, rw, rh, 0.0, 6.2832, 0, brush, ink, has_pen, pen.width))
+                    7, 8, 12 ->
+                        let q = me.rect(x + 16)
+                        let mx = (r[0] + r[2]) / 2
+                        let my_ = (r[1] + r[3]) / 2
+                        let from = math.atan2((my_ - q[1]) / max(1, rh), (q[0] - mx) / max(1, rw))
+                        var to = math.atan2((my_ - q[3]) / max(1, rh), (q[2] - mx) / max(1, rw))
+                        if to <= from
+                            to += 6.283185
+                        me.on(s, (c, ox, oy) -> me._oval(s, c, r[0] + ox, r[1] + oy, rw, rh, from, to, kind, brush, ink, has_pen, pen.width))
+                    9 ->
+                        let k = me.brush(y)
+                        if k != none
+                            let col = me._brush_color(s, k!)
+                            me.on(s, (c, ox, oy) -> me._frame(c, r[0] + ox, r[1] + oy, rw, rh, col, 1))
+                    10 -> me.on(s, (c, ox, oy) -> me._invert(c, r[0] + ox, r[1] + oy, rw, rh))
+                    11 ->
+                        let op = y & 0xffffffff
+                        if op == 0x550009 or op == 0x5A0049
+                            me.on(s, (c, ox, oy) -> me._invert(c, r[0] + ox, r[1] + oy, rw, rh))
+                        else
+                            let k = if op == 0x42 then Tool("brush", 0) else if op == 0xFF0062 then Tool("brush", 0xffffff) else brush
+                            me.on(s, (c, ox, oy) -> me._fill(s, c, r[0] + ox, r[1] + oy, rw, rh, k))
+                    14 -> me.on(s, (c, ox, oy) -> me._frame(c, r[0] + ox, r[1] + oy, rw, rh, 0xff808080, 1))
+                    15 -> me.on(s, (c, ox, oy) -> me._gradient(c, r[0] + ox, r[1] + oy, rw, rh, color(y), color(z), w == 0))
+                    else -> pass
+    func _gradient(c: canvas.Canvas, x: int, y: int, w: int, h: int, a: int, b: int, across: bool) -> int
+        c.gradient(x, y, w, h, 0.0, a, b, across)
+        return 0
+    func _invert(c: canvas.Canvas, x: int, y: int, w: int, h: int) -> int
+        c.join(c, x, y, w, h, x, y, 6)
+        return 0
+    func _frame(c: canvas.Canvas, x: int, y: int, w: int, h: int, k: int, n: int) -> int
+        c.fill(x, y, w, n, k)
+        c.fill(x, y + h - n, w, n, k)
+        c.fill(x, y, n, h, k)
+        c.fill(x + w - n, y, n, h, k)
+        return 0
+    func _line(c: canvas.Canvas, x0: int, y0: int, x1: int, y1: int, w: int, k: int) -> int
+        if x0 == x1
+            c.fill(x0 - w // 2, min(y0, y1), w, abs(y1 - y0), k)
+        else if y0 == y1
+            c.fill(min(x0, x1), y0 - w // 2, abs(x1 - x0), w, k)
+        else
+            c.line(x0 + 0.5, y0 + 0.5, x1 + 0.5, y1 + 0.5, float(w), k)
+        return 0
+    func _box(s: Surface, c: canvas.Canvas, x: int, y: int, w: int, h: int, r: float, b: Tool, ink: int, pen: bool, thick: float) -> int
+        if r > 0
+            if b.style != 1
+                c.round(x, y, w, h, r, me._brush_color(s, b))
+            if pen
+                c.outline(x, y, w, h, r, ink, thick)
+        else
+            me.paint(s, c, x, y, w, h, b)
+            if pen
+                me._frame(c, x, y, w, h, ink, max(1, int(thick)))
+        return 0
+    func _poly(s: Surface, c: canvas.Canvas, ps: [(int, int)], closed: bool, b: Tool, ink: int, pen: bool, w: int, ox: int, oy: int) -> int
+        if ps.length() < 2
+            return 0
+        if closed and b.style != 1
+            c.polygon([v for p in ps for v in [p.0 + ox + 0.5, p.1 + oy + 0.5]], me._brush_color(s, b))
+        if pen
+            for i in 1..<ps.length()
+                me._line(c, ps[i - 1].0 + ox, ps[i - 1].1 + oy, ps[i].0 + ox, ps[i].1 + oy, w, ink)
+            if closed
+                me._line(c, ps[-1].0 + ox, ps[-1].1 + oy, ps[0].0 + ox, ps[0].1 + oy, w, ink)
+        return 0
+    func _oval(s: Surface, c: canvas.Canvas, x: int, y: int, w: int, h: int, from: float, to: float, kind: int, b: Tool, ink: int, pen: bool, thick: int) -> int
+        let n = clamp((abs(w) + abs(h)) // 6, 16, 160)
+        let ps: [float] = []
+        if kind == 8
+            ps.add(x + w / 2)
+            ps.add(y + h / 2)
+        for i in 0..n
+            let k = from + (to - from) * i / n
+            ps.add(x + w / 2 + math.cos(k) * (w - 1) / 2)
+            ps.add(y + h / 2 - math.sin(k) * (h - 1) / 2)
+        if kind != 7 and b.style != 1
+            c.polygon(ps, me._brush_color(s, b))
+        if pen
+            if kind == 8 or kind == 12
+                ps.add(ps[0])
+                ps.add(ps[1])
+            c.stroke(ps, float(thick), ink)
+        return 0
+    func _blit(s: Surface, at: int)
+        let p = my.process
+        func a(i: int) -> int = p.get(at + i * 8)
+        let from = my.surfaces.get(a(5))
+        if from == none
+            return
+        let f = from!
+        if f.window != 0
+            f.canvas = my.window_canvas(f.window) or f.canvas
+        let t = my.tools.get(f.bitmap)
+        let mode = a(11)
+        if t != none
+            me.pull(t!)
+        let sx = a(6) + f.view.0 - f.org.0
+        let sy = a(7) + f.view.1 - f.org.1
+        let (x, y, w, h, sw, sh) = (a(1), a(2), a(3), a(4), a(8), a(9))
+        let op = a(10) & 0xffffffff
+        let extra = a(12)
+        me.on(s, (c, ox, oy) -> me._blit_to(c, f.canvas, t, x + ox, y + oy, w, h, sx, sy, sw, sh, op, mode, extra))
+    func _blit_to(c: canvas.Canvas, f: canvas.Canvas, t: Tool?, x: int, y: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int, op: int, mode: int, extra: int) -> int
+        var from = f
+        var fx = sx
+        var fy = sy
+        if mode == 2 and extra & 256 != 0 and t != none and t!.bits != 0 and t!.depth == 32
+            # the opacity of every pixel counts: take them as they are
+            let b = my.process.space.read(t!.bits, t!.stride * f.height)
+            if b != none
+                let raw = canvas.new(f.width, f.height)
+                for j in 0..<f.height
+                    raw.pixels.copy_from(j * f.width * 4, b!, (if t!.down then j else f.height - 1 - j) * t!.stride, f.width * 4)
+                from = raw
+        let plain = if op == 0xCC0020 then 0 else if op == 0x8800C6 then 1 else if op == 0xEE0086 then 2 else if op == 0x660046 then 3 else if op == 0x330008 then 4 else 0
+        if (mode != 0 or plain != 0) and (w != sw or h != sh) and w > 0 and h > 0 and sw > 0 and sh > 0
+            # make it large first, pixel by pixel, so that colors stay exact
+            let big = canvas.new(w, h)
+            for j in 0..<h
+                for i in 0..<w
+                    big.dot(i, j, from.pixel(fx + i * sw // w, fy + j * sh // h))
+            from = big
+            fx = 0
+            fy = 0
+        match mode
+            0 ->
+                if plain == 0
+                    me._stretch(c, from, x, y, w, h, fx, fy, sw, sh)
+                else
+                    c.join(from, fx, fy, w, h, x, y, plain)
+            1 -> c.join(from, fx, fy, w, h, x, y, 5, color(extra))
+            else ->
+                if extra & 256 != 0
+                    c.join(from, fx, fy, w, h, x, y, 7, extra & 255)
+                else
+                    c.draw_part(from, fx, fy, w, h, x, y, extra & 255)
+        return 0
+    ## Text in a box: 1 center, 2 right, 4 middle, 8 bottom, 0x10 words, 0x20 one line, 0x100 not cut, 0x400 only measure, 0x800 no &
+    func _paragraph(s: Surface, at: int, n: int, box_at: int, how: int) -> int
+        let p = my.process
+        var t = from_wide(p.space.read(at, n * 2) or zero_bytes(0)).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+        if how & 0x800 == 0
+            t = t.replace("&&", "\u{1}").replace("&", "").replace("\u{1}", "&")
+        let f = me.font(s.font)
+        let r = me.rect(box_at)
+        let high = me.line_height(f)
+        var lines: [text] = []
+        if how & 0x20 != 0
+            lines = [t.replace("\n", " ")]
+        else
+            for l in t.split("\n")
+                if how & 0x10 != 0 and me.width(f, l) > r[2] - r[0]
+                    var line = ""
+                    for w in l.split(" ")
+                        let more = if line == "" then w else line + " " + w
+                        if line != "" and me.width(f, more) > r[2] - r[0]
+                            lines.add(line)
+                            line = w
+                        else
+                            line = more
+                    lines.add(line)
+                else
+                    lines.add(l)
+        let all = lines.length() * high
+        if how & 0x400 != 0
+            let w = lines.map(l -> me.width(f, l)).max() or 0
+            me.put_rect(box_at, [r[0], r[1], r[0] + w, r[1] + all])
+            return all
+        if how & 0xC000 != 0 and me.width(f, lines[0]) > r[2] - r[0]
+            lines[0] = me.letters(f).shorten(lines[0], f.size, float(r[2] - r[0]))
+        let top = if how & 0x20 != 0 and how & 4 != 0 then r[1] + (r[3] - r[1] - high) // 2 else if how & 0x20 != 0 and how & 8 != 0 then r[3] - high else r[1]
+        me.on(s, (c, ox, oy) -> me._lines(s, c, lines, r, top, high, how, ox, oy))
+        return if how & 4 != 0 then all + top - r[1] else all
+    func _lines(s: Surface, c: canvas.Canvas, lines: [text], r: [int], top: int, high: int, how: int, ox: int, oy: int) -> int
+        let old = if how & 0x100 == 0 then c.clip(r[0] + ox, r[1] + oy, r[2] - r[0], r[3] - r[1]) else c.clip(0, 0, c.width, c.height)
+        let f = me.font(s.font)
+        for (i, l) in lines.indexed()
+            let w = me.width(f, l)
+            let x = if how & 1 != 0 then r[0] + (r[2] - r[0] - w) // 2 else if how & 2 != 0 then r[2] - w else r[0]
+            me.write(s, c, x + ox, top + i * high + oy, l)
+        c.unclip(old)
+        return 0
+use math
+## Bytes in the 16-bit form of Windows as text.
+func from_wide(b: bytes) -> text
+    let out: [text] = []
+    var i = 0
+    while i + 1 < b.length()
+        var k = b.u16(i)
+        i += 2
+        if k >= 0xD800 and k < 0xDC00 and i + 1 < b.length()
+            k = 0x10000 + ((k & 0x3ff) << 10 | (b.u16(i) & 0x3ff))
+            i += 2
+        if k >= 0xD800 and k < 0xE000
+            k = 0xFFFD
+        out.add(char(k))
+    return out.join("")
+func _curve(ps: [(int, int)]) -> [(int, int)]
+    let out = [ps[0]]
+    var i = 0
+    while i + 3 < ps.length()
+        for k in 1..16
+            let t = k / 16
+            let u = 1 - t
+            func f(a: int, b: int, c: int, d: int) -> int = round(u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d)
+            out.add((f(ps[i].0, ps[i + 1].0, ps[i + 2].0, ps[i + 3].0), f(ps[i].1, ps[i + 1].1, ps[i + 2].1, ps[i + 3].1)))
+        i += 3
+    return out
