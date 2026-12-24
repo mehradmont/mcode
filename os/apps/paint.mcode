@@ -1,0 +1,201 @@
+## Drawing pictures
+use canvas
+use image
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../system/storage"
+
+let _tools = [("brush", "Brush"), ("eraser", "Eraser"), ("slash", "Line"), ("square", "Rectangle"), ("circle", "Ellipse"), ("paint-bucket", "Fill"), ("pipette", "Pick a color")]
+let _colors = [0xff10161f, 0xff5d6d88, 0xffffffff, 0xffe5484d, 0xfff0a830, 0xffffe066, 0xff58c98b, 0xff2bb8b3, 0xff4c9bf5, 0xff7a5cf0, 0xfff0709b, 0xff8a5a3c]
+
+type Paint
+    picture: canvas.Canvas
+    path = ""
+    tool = 0
+    color = 0xff2bb8b3
+    size = 0.25
+    undo: [canvas.Canvas] = []
+    redo: [canvas.Canvas] = []
+    changed = false
+    window: shell.Window? = none
+    _from: (int, int) = (0, 0)
+    _last: (int, int) = (0, 0)
+    _drawing = false
+    func title() -> text = (if my.changed then "• " else "") + (if my.path == "" then "New picture" else storage.name_of(my.path)) + " - Paint"
+    func tile() -> text = "paint"
+    func tick() -> bool = false
+    func closing() -> bool
+        if not my.changed
+            return true
+        shell.ask("Save the picture?", "It has changes that are not stored.", ["Save", "Discard", "Cancel"], b -> me._close(b), "image")
+        return false
+    func _close(b: text)
+        if b == "Save"
+            me.save(() -> shell.remove(my.window!))
+        else if b == "Discard"
+            shell.remove(my.window!)
+    func save(then_: func())
+        if my.path == ""
+            shell.prompt("Save picture", "Name of the picture (.png or .jpg):", storage.free_name("/Pictures/Picture.png"), "Save", p -> me._save(storage.join("/Pictures", p), then_))
+        else
+            me._save(my.path, then_)
+    func _save(path: text, then_: func())
+        shell.guard(() -> me._store(if storage.ending(path) in [".png", ".jpg", ".jpeg"] then path else path + ".png", then_))
+    func _store(path: text, then_: func())
+        let p = image.Image(my.picture.width, my.picture.height, my.picture.to_rgba())
+        storage.write(path, if storage.ending(path) == ".png" then p.to_png() else p.to_jpg(92))
+        my.path = path
+        my.changed = false
+        my.window!.redraw()
+        then_()
+    func _keep()
+        my.undo.add(my.picture.copy())
+        if my.undo.length() > 20
+            my.undo.remove_at(0)
+        my.redo.clear()
+        my.changed = true
+    func _back(a: [canvas.Canvas], b: [canvas.Canvas])
+        if not a.is_empty()
+            b.add(my.picture)
+            my.picture = a.pop()
+    func _width() -> float = 1 + my.size * my.size * 60
+    func _shape(c: canvas.Canvas, x: int, y: int)
+        let (fx, fy) = my._from
+        let w = me._width()
+        if my.tool == 2
+            c.line(fx + 0.5, fy + 0.5, x + 0.5, y + 0.5, w, my.color)
+        else
+            let a = min(fx, x)
+            let b = min(fy, y)
+            let cw = max(1, abs(x - fx))
+            let ch = max(1, abs(y - fy))
+            if my.tool == 3
+                c.outline(a, b, cw, ch, 0.0, my.color, w)
+            else
+                let p: [float] = []
+                for i in 0..64
+                    let k = i * 0.0981748
+                    p.add(a + cw / 2 + cw / 2 * _cos(k))
+                    p.add(b + ch / 2 + ch / 2 * _cos(k - 1.5707963))
+                c.stroke(p, w, my.color)
+    func _fill(x: int, y: int)
+        let p = my.picture
+        let old = p.pixel(x, y)
+        if old == my.color
+            return
+        let todo = [(x, y)]
+        while not todo.is_empty()
+            let (sx, sy) = todo.pop()
+            if p.pixel(sx, sy) != old
+                continue
+            var a = sx
+            while a > 0 and p.pixel(a - 1, sy) == old
+                a -= 1
+            var b = sx
+            while b < p.width - 1 and p.pixel(b + 1, sy) == old
+                b += 1
+            p.fill(a, sy, b - a + 1, 1, my.color)
+            for ny in [sy - 1, sy + 1]
+                if ny >= 0 and ny < p.height
+                    var inside = false
+                    for i in a..b
+                        let same = p.pixel(i, ny) == old
+                        if same and not inside
+                            todo.add((i, ny))
+                        inside = same
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if u.shortcut("ctrl+z")
+            me._back(my.undo, my.redo)
+        if u.shortcut("ctrl+y") or u.shortcut("ctrl+shift+z")
+            me._back(my.redo, my.undo)
+        if u.shortcut("ctrl+s")
+            me.save(shell.none_)
+        if u.key != none and my.path == "" and u.key!.letter in ["b", "e", "l", "r", "o", "f", "p"]
+            my.tool = ["b", "e", "l", "r", "o", "f", "p"].index_of(u.key!.letter)
+        let side = 60
+        u.c.fill(0, 0, u.width, u.height, t.panel)
+        for (i, (icon, name)) in _tools.indexed()
+            if u.tool(icon, 11, 58 + i * 42, 38, my.tool == i)
+                my.tool = i
+        if u.tool("image-plus", 10, 9, 34)
+            open()
+        if u.tool("save", 48, 9, 34, false, my.changed)
+            me.save(shell.none_)
+        if u.tool("undo-2", 92, 9, 34, false, not my.undo.is_empty())
+            me._back(my.undo, my.redo)
+        if u.tool("redo-2", 128, 9, 34, false, not my.redo.is_empty())
+            me._back(my.redo, my.undo)
+        u.text("Size", 180, 18, 13.0, t.soft)
+        my.size = u.slider("size", my.size, 216, 14, 120)
+        u.c.circle(366, 26, clamp(round(me._width() / 2), 1, 18), my.color)
+        for (i, c) in _colors.indexed()
+            let x = 398 + i * 27
+            if x + 26 < u.width
+                if u.area("color {i}", x, 14, 25, 25)
+                    my.color = c
+                    if my.tool == 1 or my.tool == 6
+                        my.tool = 0
+                u.c.circle(x + 12, 26, 10, c)
+                u.c.outline(x + 2, 16, 20, 20, 10.0, 0x40808080)
+                if my.color == c
+                    u.c.outline(x - 1, 13, 26, 26, 13.0, t.accent, 2.0)
+        # the picture
+        let vw = u.width - side
+        let vh = u.height - 52
+        let old = u.c.clip(side, 52, vw, vh)
+        u.c.fill(side, 52, vw, vh, canvas.mix(t.panel, 0xff000000, 0.25))
+        let p = my.picture
+        let px = side + max(12, (vw - p.width) // 2)
+        let py = 52 + max(12, (vh - p.height) // 2)
+        let x = u.x - px
+        let y = u.y - py
+        let inside = u.over(side, 52, vw, vh)
+        if inside
+            u.cursor = "cross"
+        if inside and u.clicked
+            if my.tool == 6
+                if x >= 0 and y >= 0 and x < p.width and y < p.height
+                    my.color = p.pixel(x, y) | 0xff000000
+                    my.tool = 0
+            else
+                me._keep()
+                my._from = (x, y)
+                my._last = (x, y)
+                my._drawing = true
+                if my.tool == 5 and x >= 0 and y >= 0 and x < p.width and y < p.height
+                    me._fill(x, y)
+                    my._drawing = false
+        if my._drawing and my.tool < 2
+            let (lx, ly) = my._last
+            p.line(lx + 0.5, ly + 0.5, x + 0.5, y + 0.5, me._width() * (if my.tool == 1 then 2.0 else 1.0), if my.tool == 1 then 0xffffffff else my.color)
+            my._last = (x, y)
+        if u.released and my._drawing
+            my._drawing = false
+            if my.tool >= 2
+                me._shape(p, x, y)
+        u.c.shadow(px, py + 3, p.width, p.height, 2, 12, 0x60000000)
+        u.c.copy_part(p, 0, 0, p.width, p.height, px, py)
+        if my._drawing and my.tool >= 2
+            let o = u.c.clip(px, py, p.width, p.height)
+            let (fx, fy) = my._from
+            my._from = (fx + px, fy + py)
+            me._shape(u.c, u.x, u.y)
+            my._from = (fx, fy)
+            u.c.unclip(o)
+        u.c.unclip(old)
+
+extern func _cos(x: float) -> float = "cos"
+func open(path: text = "")
+    let size = (700, 420)
+    let p = Paint(canvas.new(size.0, size.1, 0xffffffff))
+    if path != ""
+        let i = image.decode(storage.read(path))
+        p.picture = canvas.new(i.width, i.height, 0xffffffff)
+        p.picture.draw(canvas.from_rgba(i.width, i.height, i.pixels), 0, 0)
+        p.path = path
+    let w = shell.open(p, 800, 510)
+    p.window = w
+    w.least_width = 470
+    w.least_height = 420

@@ -1,0 +1,3 @@
+package main
+import ("fmt"; "os"; "sort"; "strings"; "sync"; "time")
+func main() { fmt.Println("Hello from Go", strings.Repeat("=", 5)); m := map[string]int{"x": 1, "y": 2}; k := []string{}; for a := range m { k = append(k, a) }; sort.Strings(k); fmt.Println(k); var w sync.WaitGroup; c := make(chan int, 10); for i := 0; i < 5; i++ { w.Add(1); go func(i int) { defer w.Done(); time.Sleep(time.Millisecond * 5); c <- i * i }(i) }; w.Wait(); close(c); s := 0; for v := range c { s += v }; fmt.Println("sum", s); os.WriteFile("go.txt", []byte("written by Go"), 0644); b, e := os.ReadFile("go.txt"); fmt.Println(string(b), e) }

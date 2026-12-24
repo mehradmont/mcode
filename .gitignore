@@ -8,3 +8,4 @@
 /installer/version.rc
 /mcode
 !/download/*.exe
+!/os/disk/Programs/*.exe

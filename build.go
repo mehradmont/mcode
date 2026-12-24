@@ -22,6 +22,9 @@ type build struct {
 	windowed bool
 	console  bool
 	icon     string
+	bare     bool   // a program that is its own operating system
+	size     int    // of its disk in MB
+	disk     string // folder with the first files of the disk
 }
 
 func newBuild(file string) *build {
@@ -123,6 +126,11 @@ func (b *build) compile(out string) (string, bool) {
 	if !b.quick && !b.console && b.c.UsesStd("gui", "game", "desktop") {
 		b.windowed = true
 	}
+	if !b.bare && b.c.UsesStd("hardware", "canvas") {
+		fmt.Fprintln(os.Stderr, "this program works without an operating system (it uses 'hardware' or 'canvas')\nbuild it with: mcode build "+b.file+" --os")
+		return "", false
+	}
+	b.c.Windows = runtime.GOOS == "windows" || b.bare
 	csrc := b.c.Generate()
 	if os.Getenv("MCODE_KEEP_C") != "" {
 		os.WriteFile(os.Getenv("MCODE_KEEP_C"), []byte(csrc), 0o644)
@@ -155,6 +163,16 @@ func (b *build) compile(out string) (string, bool) {
 		fmt.Fprintln(os.Stderr, err)
 		return "", false
 	}
+	for i, f := range b.c.Embeds {
+		d, err := os.ReadFile(f)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(tmp, fmt.Sprintf("emb%d.bin", i)), d, 0o644)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return "", false
+		}
+	}
 	opt := []string{"-O2", "-fwrapv", "-fno-strict-aliasing", "-std=gnu11", "-Werror=implicit-function-declaration", "-Werror=int-conversion", "-Werror=incompatible-pointer-types", "-ffunction-sections", "-fno-ident", "-fno-asynchronous-unwind-tables", "-fno-math-errno", "-ffp-contract=off"}
 	if b.quick {
 		opt[0] = "-O1"
@@ -166,6 +184,9 @@ func (b *build) compile(out string) (string, bool) {
 		}
 		fmt.Fprintf(os.Stderr, "internal compiler problem while %s:\n%s\n", step, err)
 		return "", false
+	}
+	if b.bare {
+		return b.compileBare(h, rt, tmp, near, opt, abs, fail)
 	}
 	if runtime.GOOS == "windows" {
 		bin := filepath.Join(h, "toolchain", "bin")
@@ -236,7 +257,7 @@ func (b *build) compile(out string) (string, bool) {
 			return "", false
 		}
 	} else {
-		a := append(append([]string{}, opt...), "-I", rt, cf, "-o", abs, "-L", rt, "-s", "-Wl,--gc-sections", "-Wl,-z,stack-size=67108864", "-lmcrt", "-lm", "-lpthread", "-ldl")
+		a := append(append([]string{}, opt...), "-I", rt, "-Wa,-I,"+tmp, cf, "-o", abs, "-L", rt, "-s", "-Wl,--gc-sections", "-Wl,-z,stack-size=67108864", "-lmcrt", "-lm", "-lpthread", "-ldl")
 		for _, d := range b.c.ExternLibs() {
 			a = append(a, "-l"+d)
 		}
@@ -248,6 +269,67 @@ func (b *build) compile(out string) (string, bool) {
 		os.WriteFile(abs+".key", []byte(key), 0o644)
 	} else {
 		os.Remove(abs + ".key")
+	}
+	return abs, true
+}
+
+// compileBare makes a kernel (a UEFI program) and a disk that starts it.
+func (b *build) compileBare(h, rt, tmp string, near func(string) string, opt []string, abs string, fail func(string, error) (string, bool)) (string, bool) {
+	link := func(rt, lib, gcc string) []string {
+		return []string{"-m", "i386pep", "--subsystem", "10", "-e", "efi_main", "-s", "--gc-sections", "--dynamicbase", "-o", "p.efi", "p.o", "-L", rt, "-L", lib, "-L", gcc, "--start-group", "-lmcos", "-lmingwex", "-lgcc", "--end-group"}
+	}
+	if !fileExists(filepath.Join(rt, "libmcos.a")) {
+		fmt.Fprintln(os.Stderr, "the file 'libmcos.a' is missing in", rt, "- please reinstall Mcode")
+		return "", false
+	}
+	if runtime.GOOS == "windows" {
+		bin, lib := filepath.Join(h, "toolchain", "bin"), filepath.Join(h, "toolchain", "lib")
+		a := append([]string{"-quiet", "-mtune=generic", "-march=x86-64", "-I", near(rt)}, opt...)
+		if err := tool(tmp, filepath.Join(bin, "cc1.exe"), append(a, "p.c", "-o", "p.s")...); err != nil {
+			return fail("compiling", err)
+		}
+		if err := tool(tmp, filepath.Join(bin, "as.exe"), "-o", "p.o", "p.s"); err != nil {
+			return fail("assembling", err)
+		}
+		if err := tool(tmp, filepath.Join(bin, "ld.exe"), link(near(rt), near(lib), near(lib))...); err != nil {
+			return fail("linking", err)
+		}
+	} else {
+		cc := "x86_64-w64-mingw32-gcc"
+		if err := tool(tmp, cc, append(append([]string{}, opt...), "-I", rt, "-c", "p.c", "-o", "p.o")...); err != nil {
+			return fail("compiling", err)
+		}
+		g, _ := exec.Command(cc, "-print-libgcc-file-name").Output()
+		if err := tool(tmp, "x86_64-w64-mingw32-ld", link(rt, "/usr/x86_64-w64-mingw32/lib", filepath.Dir(strings.TrimSpace(string(g))))...); err != nil {
+			return fail("linking", err)
+		}
+	}
+	efi, err := os.ReadFile(filepath.Join(tmp, "p.efi"))
+	if err != nil {
+		return fail("linking", err)
+	}
+	var files []*fatNode
+	if b.disk != "" {
+		if files, err = diskFiles(b.disk); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return "", false
+		}
+	}
+	files = append(files, &fatNode{name: "EFI", dir: true, kids: []*fatNode{{name: "BOOT", dir: true, kids: []*fatNode{{name: "BOOTX64.EFI", data: efi}}}}})
+	img, err := buildDisk(files, b.size, efi)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return "", false
+	}
+	if strings.EqualFold(filepath.Ext(abs), ".vdi") {
+		img = vdi(img, efi)
+	}
+	if strings.EqualFold(filepath.Ext(abs), ".efi") {
+		img = efi
+	}
+	if err := os.WriteFile(abs, img, 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return "", false
 	}
 	return abs, true
 }

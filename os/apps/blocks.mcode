@@ -1,0 +1,139 @@
+## Falling blocks
+use hardware
+use canvas
+use random
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+
+let _shapes = [[(0, 1), (1, 1), (2, 1), (3, 1)], [(1, 0), (2, 0), (1, 1), (2, 1)], [(1, 0), (0, 1), (1, 1), (2, 1)], [(1, 0), (2, 0), (0, 1), (1, 1)], [(0, 0), (1, 0), (1, 1), (2, 1)], [(0, 0), (0, 1), (1, 1), (2, 1)], [(2, 0), (0, 1), (1, 1), (2, 1)]]
+let _colors = [0xff43c6e8, 0xfff0a830, 0xffa07bf0, 0xff58c98b, 0xffff6b6b, 0xff4c9bf5, 0xffff9b52]
+type Blocks
+    field: [int] = [0 for _ in 1..200]
+    kind = 0
+    cells: [(int, int)] = []
+    x = 3
+    y = 0
+    after = 0
+    points = 0
+    lines = 0
+    on = false
+    begun = false
+    next = 0
+    window: shell.Window? = none
+    func title() -> text = "Blocks"
+    func tile() -> text = "tetris"
+    func closing() -> bool = true
+    func start()
+        my.field = [0 for _ in 1..200]
+        my.points = 0
+        my.lines = 0
+        my.after = random.int(0, 6)
+        my.on = true
+        my.begun = true
+        me._new()
+    func _new()
+        my.kind = my.after
+        my.after = random.int(0, 6)
+        my.cells = _shapes[my.kind].copy()
+        my.x = 3
+        my.y = 0
+        my.next = hardware.ticks() + me._speed()
+        if not me._fits(my.cells, my.x, my.y)
+            my.on = false
+    func _speed() -> int = max(90, 620 - my.lines // 5 * 55)
+    func _fits(c: [(int, int)], x: int, y: int) -> bool
+        for (a, b) in c
+            let k = (y + b) * 10 + x + a
+            if x + a < 0 or x + a > 9 or y + b > 19 or (y + b >= 0 and my.field[k] != 0)
+                return false
+        return true
+    func _turn()
+        if my.kind == 1
+            return
+        let n = if my.kind == 0 then 3 else 2
+        let c = my.cells.map(p -> (n - p.1, p.0))
+        for d in [0, -1, 1, -2, 2]
+            if me._fits(c, my.x + d, my.y)
+                my.cells = c
+                my.x += d
+                return
+    func _down() -> bool
+        if me._fits(my.cells, my.x, my.y + 1)
+            my.y += 1
+            return true
+        for (a, b) in my.cells
+            my.field[(my.y + b) * 10 + my.x + a] = my.kind + 1
+        var full = 0
+        for r in 0..19
+            if not my.field.slice(r * 10, r * 10 + 10).contains(0)
+                full += 1
+                for k in 0..<10
+                    my.field.remove_at(r * 10)
+                    my.field.insert(0, 0)
+        my.lines += full
+        my.points += [0, 40, 100, 300, 1200][full] + 4
+        me._new()
+        return false
+    func tick() -> bool
+        if not my.on or hardware.ticks() < my.next or my.window == none or not my.window!.ui.active
+            return false
+        my.next = hardware.ticks() + me._speed()
+        me._down()
+        return true
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if u.key != none and my.on
+            match u.key!.name
+                "left" -> if me._fits(my.cells, my.x - 1, my.y) then _shift(me, -1) else shell.none_()
+                "right" -> if me._fits(my.cells, my.x + 1, my.y) then _shift(me, 1) else shell.none_()
+                "up" -> me._turn()
+                "down" ->
+                    me._down()
+                    my.next = hardware.ticks() + me._speed()
+                "space" ->
+                    while me._down()
+                        my.points += 1
+                else -> pass
+        else if u.key != none and u.key!.name in ["enter", "space"]
+            me.start()
+        let s = min((u.height - 32) // 20, (u.width - 190) // 10)
+        let ox = 16
+        let oy = 16
+        u.c.round(ox - 4, oy - 4, s * 10 + 8, s * 20 + 8, 8.0, t.panel)
+        for k in 0..<200
+            let v = my.field[k]
+            if v > 0
+                _block(u.c, ox + k % 10 * s, oy + k // 10 * s, s, _colors[v - 1])
+            else
+                u.c.fill(ox + k % 10 * s, oy + k // 10 * s, s - 1, s - 1, canvas.alpha(t.hover, 50))
+        if my.on
+            var g = my.y
+            while me._fits(my.cells, my.x, g + 1)
+                g += 1
+            for (a, b) in my.cells
+                u.c.outline(ox + (my.x + a) * s + 1, oy + (g + b) * s + 1, s - 2, s - 2, 4.0, canvas.alpha(_colors[my.kind], 120))
+            for (a, b) in my.cells
+                _block(u.c, ox + (my.x + a) * s, oy + (my.y + b) * s, s, _colors[my.kind])
+        let px = ox + s * 10 + 24
+        u.text("Points", px, 20, 13.0, t.soft)
+        u.text("{my.points}", px, 38, 24.0, t.text, theme.bold)
+        u.text("Lines", px, 80, 13.0, t.soft)
+        u.text("{my.lines}", px, 98, 24.0, t.text, theme.bold)
+        u.text("Next", px, 142, 13.0, t.soft)
+        if my.begun
+            for (a, b) in _shapes[my.after]
+                _block(u.c, px + a * 20, 166 + b * 20, 20, _colors[my.after])
+        if not my.on
+            if my.begun
+                u.text("The field is full", px, 226, 13.5, t.danger, none, "left", 130)
+            if u.button(if my.begun then "Play again" else "Play", px, 250, 118, 34, "main")
+                me.start()
+        u.paragraph("Arrows move and turn, space drops.", px, u.height - 70, 120, 12.0, t.faint)
+func _shift(b: Blocks, n: int)
+    b.x += n
+func _block(c: canvas.Canvas, x: int, y: int, s: int, color: int)
+    c.gradient(x, y, s - 1, s - 1, s * 0.18, canvas.mix(color, 0xffffffff, 0.18), canvas.mix(color, 0xff000000, 0.16))
+func open()
+    let g = Blocks()
+    g.window = shell.open(g, 430, 520, false)

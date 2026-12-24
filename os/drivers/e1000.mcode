@@ -1,0 +1,82 @@
+## Intel network cards; virtual computers imitate them
+use hardware
+use binary
+use "pci"
+
+let _count = 64
+type Card
+    base: int
+    memory: int # list of received packets, list of sent packets, then the packets
+    address: bytes # the hardware address
+    _in = 0
+    _out = 0
+    func link() -> bool = hardware.read(my.base + 8) & 2 != 0
+    func start()
+        hardware.write(my.base, hardware.read(my.base) | 0x04000000) # reset
+        hardware.pause(20000)
+        hardware.write(my.base + 0xD8, 0xffffffff) # no interrupts
+        hardware.write(my.base, (hardware.read(my.base) | 0x40) & ~0x80000008) # link up
+        for i in 0..<128
+            hardware.write(my.base + 0x5200 + i * 4, 0)
+        let a = my.address
+        hardware.write(my.base + 0x5400, a.u32(0))
+        hardware.write(my.base + 0x5404, a.u16(4) | 0x80000000)
+        for i in 0..<_count
+            hardware.write(my.memory + i * 16, me._packet(i), 8)
+            hardware.write(my.memory + i * 16 + 8, 0, 8)
+            hardware.write(my.memory + 0x1000 + i * 16, me._packet(_count + i), 8)
+            hardware.write(my.memory + 0x1000 + i * 16 + 8, 0, 8)
+        for (at, list) in [(0x2800, my.memory), (0x3800, my.memory + 0x1000)]
+            hardware.write(my.base + at, list & 0xffffffff)
+            hardware.write(my.base + at + 4, list >> 32)
+            hardware.write(my.base + at + 8, _count * 16)
+            hardware.write(my.base + at + 16, 0)
+        hardware.write(my.base + 0x2818, _count - 1)
+        hardware.write(my.base + 0x3818, 0)
+        hardware.write(my.base + 0x410, 0x0060200A)
+        hardware.write(my.base + 0x400, 0x0103F0FA)
+        hardware.write(my.base + 0x100, 0x04008002) # receive: broadcast too, without checksum
+    func _packet(i: int) -> int = my.memory + 0x2000 + i * 2048
+    func send(b: bytes)
+        let d = my.memory + 0x1000 + my._out * 16
+        let n = max(60, b.length())
+        hardware.store(me._packet(_count + my._out), b.plus(zero_bytes(n - b.length())), 0, n)
+        hardware.write(d + 8, n | 0x0B000000)
+        hardware.write(d + 12, 0)
+        my._out = (my._out + 1) % _count
+        hardware.write(my.base + 0x3818, my._out)
+    ## The next packet that has arrived.
+    func receive() -> bytes?
+        let d = my.memory + my._in * 16
+        let s = hardware.read(d + 12)
+        if s & 1 == 0
+            return none
+        let n = hardware.read(d + 8, 2)
+        let b = zero_bytes(n)
+        hardware.load(me._packet(my._in), b, 0, min(n, 2048))
+        hardware.write(d + 8, 0, 8)
+        hardware.write(my.base + 0x2818, my._in)
+        my._in = (my._in + 1) % _count
+        return b
+func _eeprom(base: int, at: int) -> int
+    hardware.write(base + 0x14, 1 | at << 8)
+    let end = hardware.ticks() + 50
+    while hardware.read(base + 0x14) & 0x10 == 0
+        if hardware.ticks() > end
+            return -1
+    return hardware.read(base + 0x14) >> 16 & 0xffff
+func find() -> Card?
+    for d in pci.find(2, 0)
+        if d.vendor == 0x8086 and d.model in [0x100E, 0x100F, 0x1004, 0x1015, 0x10D3, 0x10EA, 0x1502, 0x153A, 0x15B8, 0x15B7, 0x1539]
+            d.enable()
+            let base = d.memory(0, 0x20000)
+            let a = zero_bytes(8)
+            a.set_number(0, hardware.read(base + 0x5400), 4)
+            a.set_number(4, hardware.read(base + 0x5404), 4)
+            if a.u32(0) == 0
+                for i in 0..2
+                    a.set_number(i * 2, max(0, _eeprom(base, i)), 2)
+            let c = Card(base, hardware.allocate(0x2000 + 2 * _count * 2048), a.slice(0, 6))
+            c.start()
+            return c
+    return none

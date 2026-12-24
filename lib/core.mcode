@@ -364,6 +364,12 @@ extend<T> [T]
             if test(x)
                 return x
         return none
+    ## The position of the first item that fits the test, or none.
+    func find_index(test: (T) -> bool) -> int?
+        for i in 0..<me.length()
+            if test(me._peek(i))
+                return i
+        return none
     func any(test: (T) -> bool) -> bool
         for x in me
             if test(x)

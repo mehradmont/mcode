@@ -1,0 +1,567 @@
+## The FAT32 file system: the one that every computer and every firmware can read
+use binary
+use "../drivers/drive"
+
+## A file or folder in a list.
+type Entry
+    name: text
+    folder: bool
+    size: int
+    first: int # its first cluster
+    changed: int = 0 # date << 16 | time, as FAT stores it
+    home: int = 0 # the cluster of the folder it is in
+    at: int = 0 # where its 32 bytes are in that folder
+    long_at: int = 0 # where its long name begins
+    attributes: int = 0
+
+## Gives the current date and time as FAT stores them; the kernel sets this.
+let clock: [() -> int] = []
+func _now() -> int = if clock.is_empty() then 0x58210000 else clock[0]()
+
+func fail_file(message: text)
+    fail error(message, kind: "file")
+
+type Volume
+    drive: drive.Drive
+    start: int
+    writable: bool
+    label: text = ""
+    serial: int = 0
+    piece: int = 0 # bytes in a cluster
+    clusters: int = 0
+    root: int = 2
+    _spc = 1
+    _table = 0
+    _table_size = 0
+    _tables = 2
+    _data = 0
+    _cache: {int: bytes} = {} # parts of the table, 4096 bytes each
+    _dirty: {int} = {}
+    _folders: {int: bytes} = {}
+    _next = 2
+    _free = -1
+    _info = 0 # the sector with the summary
+
+    ## Reads the first sector; false when this is no FAT32.
+    func open() -> bool
+        let b = my.drive.read(my.start, 1)
+        if b.u16(510) != 0xAA55 or b.u16(11) != 512 or b.u16(22) != 0 or b.u32(36) == 0
+            return false
+        my._spc = b[13]
+        if my._spc == 0
+            return false
+        my.piece = my._spc * 512
+        my._table = my.start + b.u16(14)
+        my._tables = b[16]
+        my._table_size = b.u32(36)
+        my._data = my._table + my._tables * my._table_size
+        let all = if b.u16(19) != 0 then b.u16(19) else b.u32(32)
+        my.clusters = (all - (my._data - my.start)) // my._spc
+        my.root = b.u32(44)
+        my._info = b.u16(48)
+        my.serial = b.u32(67)
+        my.label = b.text_at(71, 11)
+        return my.clusters > 0
+    func size() -> int = my.clusters * my.piece
+
+    # ------------------------------------------------ the table of clusters
+    func _part(cluster: int) -> bytes
+        let k = cluster // 1024
+        if k in my._cache
+            return my._cache[k]
+        if my._cache.length() > 512
+            me.flush()
+            my._cache.clear()
+        let b = my.drive.read(my._table + k * 8, 8)
+        my._cache[k] = b
+        return b
+    func _get(cluster: int) -> int = me._part(cluster).u32(cluster % 1024 * 4) & 0x0FFFFFFF
+    func _set(cluster: int, value: int)
+        let b = me._part(cluster)
+        let at = cluster % 1024 * 4
+        b.set_number(at, (b.u32(at) & 0xF0000000) | value, 4)
+        my._dirty.add(cluster // 1024)
+    ## Writes the changed parts of the table to both copies.
+    func flush()
+        for k in my._dirty
+            for i in 0..<my._tables
+                my.drive.write(my._table + i * my._table_size + k * 8, my._cache[k].slice(0, min(8, my._table_size - k * 8) * 512))
+        if not my._dirty.is_empty() and my._info > 0 and my._info < 32
+            let b = my.drive.read(my.start + my._info, 1)
+            if b.u32(484) == 0x61417272
+                b.set_number(488, me.free_space() // my.piece, 4)
+                b.set_number(492, my._next, 4)
+                my.drive.write(my.start + my._info, b)
+        my._dirty.clear()
+    func chain(first: int) -> [int]
+        let out: [int] = []
+        var c = first
+        while c >= 2 and c < my.clusters + 2 and out.length() <= my.clusters
+            out.add(c)
+            c = me._get(c)
+        return out
+    func free_space() -> int
+        if my._free < 0
+            var n = 0
+            var c = 2
+            while c < my.clusters + 2
+                let b = me._part(c)
+                let stop = min((c // 1024 + 1) * 1024, my.clusters + 2)
+                while c < stop
+                    if b.u32(c % 1024 * 4) & 0x0FFFFFFF == 0
+                        n += 1
+                    c += 1
+            my._free = n
+        return my._free * my.piece
+    ## Finds free clusters and joins them behind 'last' (0 = a new chain).
+    func _grow(last: int, count: int) -> [int]
+        if me.free_space() < count * my.piece
+            fail_file("the disk is full")
+        let out: [int] = []
+        var before = last
+        var c = my._next
+        while out.length() < count
+            if c >= my.clusters + 2
+                c = 2
+            if me._get(c) == 0
+                me._set(c, 0x0FFFFFFF)
+                if before != 0
+                    me._set(before, c)
+                before = c
+                out.add(c)
+            c += 1
+        my._next = c
+        my._free -= count
+        return out
+    func _release(first: int)
+        for c in me.chain(first)
+            me._set(c, 0)
+            my._free += if my._free < 0 then 0 else 1
+            my._next = min(my._next, c)
+
+    ## Gives the clusters of an old version of a file back.
+    func release_chain(first: int)
+        if first >= 2
+            me._release(first)
+            me.flush()
+
+    # ------------------------------------------------ data
+    func _sector(cluster: int) -> int = my._data + (cluster - 2) * my._spc
+    ## Reads clusters; neighbours are read together.
+    func _load(chain: [int], from: int, count: int) -> bytes
+        let out = zero_bytes(count * my.piece)
+        var i = 0
+        while i < count
+            var n = 1
+            while i + n < count and chain[from + i + n] == chain[from + i] + n
+                n += 1
+            out.copy_from(i * my.piece, my.drive.read(me._sector(chain[from + i]), n * my._spc), 0, n * my.piece)
+            i += n
+        return out
+    func _store(chain: [int], from: int, data: bytes)
+        let count = data.length() // my.piece
+        var i = 0
+        while i < count
+            var n = 1
+            while i + n < count and chain[from + i + n] == chain[from + i] + n
+                n += 1
+            my.drive.write(me._sector(chain[from + i]), data.slice(i * my.piece, (i + n) * my.piece))
+            i += n
+
+    # ------------------------------------------------ folders
+    func _folder(first: int) -> bytes
+        if first not in my._folders
+            let c = me.chain(first)
+            if my._folders.length() > 64
+                my._folders.clear()
+            my._folders[first] = me._load(c, 0, c.length())
+        return my._folders[first]
+    func _save_folder(first: int, at: int, count: int)
+        let b = my._folders[first]
+        let c = me.chain(first)
+        for k in (at // my.piece)..((at + count - 1) // my.piece)
+            me._store(c, k, b.slice(k * my.piece, (k + 1) * my.piece))
+    func list(folder: int) -> [Entry]
+        let b = me._folder(folder)
+        let out: [Entry] = []
+        var long = ""
+        var long_at = -1
+        var i = 0
+        while i < b.length()
+            let k = b[i]
+            if k == 0
+                break
+            let a = b[i + 11]
+            if k == 0xE5
+                long = ""
+                long_at = -1
+            else if a & 0x3F == 0x0F
+                if k & 0x40 != 0
+                    long = ""
+                    long_at = i
+                long = _long_part(b, i) + long
+            else if a & 8 != 0
+                long = ""
+                long_at = -1
+            else
+                var name = long
+                if name == ""
+                    let e = b.text_at(i + 8, 3)
+                    let low = b[i + 12]
+                    name = b.text_at(i, 8)
+                    name = if low & 8 != 0 then name.lower() else name
+                    if e != ""
+                        name += "." + (if low & 16 != 0 then e.lower() else e)
+                if name != "." and name != ".."
+                    out.add(Entry(name, a & 16 != 0, b.u32(i + 28), b.u16(i + 20) << 16 | b.u16(i + 26), b.u16(i + 24) << 16 | b.u16(i + 22), folder, i, if long_at < 0 then i else long_at, a))
+                long = ""
+                long_at = -1
+            i += 32
+        return out
+    func find(folder: int, name: text) -> Entry?
+        let n = name.lower()
+        for e in me.list(folder)
+            if e.name.lower() == n
+                return e
+        return none
+    func _check()
+        if not my.writable
+            fail_file("this disk is only for reading")
+    ## Makes a new entry in a folder and returns it.
+    func add(folder: int, name: text, is_folder: bool, first: int = 0, size: int = 0) -> Entry
+        me._check()
+        check_name(name)
+        if me.find(folder, name) != none
+            fail_file("'{name}' exists already")
+        var b = me._folder(folder)
+        let units = _units(name)
+        let need = (units.length() + 12) // 13 + 1
+        # a gap that is large enough
+        var at = -1
+        var run = 0
+        var i = 0
+        while i < b.length()
+            if b[i] == 0 or b[i] == 0xE5
+                run += 1
+                if run == need
+                    at = i - (need - 1) * 32
+                    break
+            else
+                run = 0
+            i += 32
+        if at < 0 # the folder grows
+            let c = me.chain(folder)
+            let more = me._grow(c[-1], (need * 32 + my.piece - 1) // my.piece)
+            me._store(more, 0, zero_bytes(more.length() * my.piece))
+            me.flush()
+            at = b.length() - run * 32
+            b.extend_with(zero_bytes(more.length() * my.piece))
+        let short = me._short(folder, name)
+        var sum = 0
+        for c in short
+            sum = ((sum >> 1) + (sum & 1) * 128 + c) & 255
+        let parts = need - 1
+        for k in 0..<parts
+            let p = at + k * 32
+            let n = parts - k
+            b.fill(p, 32, 0)
+            b[p] = n | (if k == 0 then 0x40 else 0)
+            b[p + 11] = 0x0F
+            b[p + 13] = sum
+            for j in 0..12
+                let u = (n - 1) * 13 + j
+                b.set_number(p + _places[j], if u < units.length() then units[u] else if u == units.length() then 0 else 0xFFFF, 2)
+        let p = at + parts * 32
+        b.fill(p, 32, 0)
+        b.copy_from(p, short, 0, 11)
+        let now = _now()
+        b[p + 11] = if is_folder then 0x10 else 0x20
+        b.set_number(p + 14, now & 0xffff, 2)
+        b.set_number(p + 16, now >> 16, 2)
+        b.set_number(p + 18, now >> 16, 2)
+        let e = Entry(name, is_folder, size, first, now, folder, p, at, if is_folder then 0x10 else 0x20)
+        me._fields(b, e)
+        me._save_folder(folder, at, need * 32)
+        return e
+    func _fields(b: bytes, e: Entry)
+        b.set_number(e.at + 20, e.first >> 16, 2)
+        b.set_number(e.at + 26, e.first & 0xffff, 2)
+        b.set_number(e.at + 22, e.changed & 0xffff, 2)
+        b.set_number(e.at + 24, e.changed >> 16, 2)
+        b.set_number(e.at + 28, if e.folder then 0 else e.size, 4)
+    ## Stores a new size, place or time of an entry.
+    func update(e: Entry)
+        me._check()
+        me._fields(me._folder(e.home), e)
+        me._save_folder(e.home, e.at, 32)
+    func _short(folder: int, name: text) -> bytes
+        let used: {text} = {}
+        let b = me._folder(folder)
+        var i = 0
+        while i < b.length() and b[i] != 0
+            used.add(text(b.slice(i, i + 11)))
+            i += 32
+        func clean(t: text) -> text = [c for c in t.upper().chars() if c.byte_length() == 1 and (c.is_letter() or c.is_digit() or c in "_-$~!#%&()@^")].join("")
+        let dot = name.find_last(".") or 0
+        let base = clean(if dot > 0 then name.take(dot) else name)
+        let ending = clean(if dot > 0 then name.drop(dot + 1) else "").take(3)
+        for n in 1..999999
+            let tail = "~{n}"
+            let s = (if base == "" then "FILE" else base).take(8 - tail.length()) + tail
+            let full = s.pad_right(8) + ending.pad_right(3)
+            if full not in used
+                return bytes(full)
+        fail "no short name is free"
+    ## Marks an entry as deleted; its data stays.
+    func _erase(e: Entry)
+        let b = me._folder(e.home)
+        for i in (e.long_at // 32)..(e.at // 32)
+            b[i * 32] = 0xE5
+        me._save_folder(e.home, e.long_at, e.at - e.long_at + 32)
+    func new_folder(folder: int, name: text) -> Entry
+        me._check()
+        check_name(name)
+        if me.find(folder, name) != none
+            fail_file("'{name}' exists already")
+        let c = me._grow(0, 1)
+        let b = zero_bytes(my.piece)
+        let now = _now()
+        for i in 0..1
+            b.copy_from(i * 32, bytes(if i == 0 then ".          " else "..         "), 0, 11)
+            b[i * 32 + 11] = 0x10
+            let to = if i == 0 then c[0] else if folder == my.root then 0 else folder
+            b.set_number(i * 32 + 20, to >> 16, 2)
+            b.set_number(i * 32 + 26, to & 0xffff, 2)
+            b.set_number(i * 32 + 22, now & 0xffff, 2)
+            b.set_number(i * 32 + 24, now >> 16, 2)
+        me._store(c, 0, b)
+        me.flush()
+        return me.add(folder, name, true, c[0])
+    ## Deletes a file, or a folder with everything in it.
+    func remove(e: Entry)
+        me._check()
+        if e.folder
+            for x in me.list(e.first)
+                me.remove(x)
+            my._folders.remove(e.first)
+        me._erase(e)
+        if e.first >= 2
+            me._release(e.first)
+        me.flush()
+    ## Gives an entry another name or another folder.
+    func move(e: Entry, folder: int, name: text) -> Entry
+        me._check()
+        check_name(name)
+        let old = me.find(folder, name)
+        if old != none and not (old.home == e.home and old.at == e.at)
+            fail_file("'{name}' exists already")
+        if e.folder and me._inside(folder, e.first)
+            fail_file("a folder cannot be moved into itself")
+        me._erase(e)
+        let n = me.add(folder, name, e.folder, e.first, e.size)
+        n.changed = e.changed
+        me.update(n)
+        if e.folder and folder != e.home # it points back to its new home
+            let b = me._folder(e.first)
+            let to = if folder == my.root then 0 else folder
+            b.set_number(32 + 20, to >> 16, 2)
+            b.set_number(32 + 26, to & 0xffff, 2)
+            me._save_folder(e.first, 0, 64)
+        return n
+    func _inside(folder: int, other: int) -> bool
+        var f = folder
+        repeat 100
+            if f == other
+                return true
+            if f == my.root or f == 0
+                return false
+            let b = me._folder(f)
+            f = b.u16(32 + 20) << 16 | b.u16(32 + 26)
+        return false
+    func open_file(e: Entry) -> File = File(me, e, me.chain(e.first))
+
+## An open file: reading and writing at any place.
+type File
+    volume: Volume
+    entry: Entry
+    _chain: [int]
+    changed = false
+    func size() -> int = my.entry.size
+    func read(at: int, count: int) -> bytes
+        let n = min(count, my.entry.size - at)
+        if n <= 0
+            return zero_bytes(0)
+        let p = my.volume.piece
+        let a = at // p
+        let z = (at + n - 1) // p
+        if z >= my._chain.length()
+            fail_file("'{my.entry.name}' is damaged")
+        let b = my.volume._load(my._chain, a, z - a + 1)
+        return if at % p == 0 and n == b.length() then b else b.slice(at - a * p, at - a * p + n)
+    func write(at: int, data: bytes)
+        my.volume._check()
+        let n = data.length()
+        if n == 0
+            return
+        if at > my.entry.size
+            me.write(my.entry.size, zero_bytes(at - my.entry.size))
+        let p = my.volume.piece
+        let need = (at + n + p - 1) // p
+        if need > my._chain.length()
+            let more = my.volume._grow(if my._chain.is_empty() then 0 else my._chain[-1], need - my._chain.length())
+            if my._chain.is_empty()
+                my.entry.first = more[0]
+            my._chain.add_all(more)
+        let a = at // p
+        let z = (at + n - 1) // p
+        # whole clusters are written as they are, the edges are read first
+        var b = data
+        if at % p != 0 or n % p != 0
+            b = zero_bytes((z - a + 1) * p)
+            if at % p != 0
+                b.copy_from(0, my.volume._load(my._chain, a, 1), 0, p)
+            if (at + n) % p != 0 and at + n < my.entry.size
+                b.copy_from((z - a) * p, my.volume._load(my._chain, z, 1), 0, p)
+            b.copy_from(at - a * p, data, 0, n)
+        my.volume._store(my._chain, a, b)
+        my.entry.size = max(my.entry.size, at + n)
+        my.changed = true
+    ## Makes the file shorter or longer.
+    func resize(size: int)
+        my.volume._check()
+        if size > my.entry.size
+            me.write(my.entry.size, zero_bytes(size - my.entry.size))
+            return
+        let keep = (size + my.volume.piece - 1) // my.volume.piece
+        if keep < my._chain.length()
+            my.volume._release(my._chain[keep])
+            if keep > 0
+                my.volume._set(my._chain[keep - 1], 0x0FFFFFFF)
+            else
+                my.entry.first = 0
+            my._chain.resize(keep, 0)
+        my.entry.size = size
+        my.changed = true
+    ## Stores size, time and the table of clusters.
+    func save()
+        if my.changed
+            my.volume.flush()
+            my.entry.changed = _now()
+            my.volume.update(my.entry)
+            my.changed = false
+
+let _places = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+## Long names are stored as 16-bit units.
+func _units(name: text) -> [int]
+    let out: [int] = []
+    for c in name.chars()
+        let k = c.code()
+        if k > 0xFFFF
+            out.add(0xD800 | (k - 0x10000) >> 10)
+            out.add(0xDC00 | (k - 0x10000) & 0x3FF)
+        else
+            out.add(k)
+    return out
+func _long_part(b: bytes, at: int) -> text
+    var t = ""
+    var high = 0
+    for p in _places
+        let u = b.u16(at + p)
+        if u == 0 or u == 0xFFFF
+            break
+        if u >= 0xD800 and u < 0xDC00
+            high = u
+        else if u >= 0xDC00 and u < 0xE000
+            t += if high == 0 then "?" else char(0x10000 + ((high & 0x3FF) << 10) + (u & 0x3FF))
+            high = 0
+        else
+            t += char(u)
+    return t
+func check_name(name: text)
+    if name.trim() == "" or name == "." or name == ".." or _units(name).length() > 200
+        fail_file("this is not a possible name")
+    for c in name.chars()
+        if c in "\\/:*?\"<>|" or c.code() < 32
+            fail_file("a name cannot contain  \\ / : * ? \" < > |")
+    if name.ends_with(".") or name.ends_with(" ")
+        fail_file("a name cannot end with a dot or a space")
+
+## Looks for FAT32 on a disk, with or without a partition table.
+func volumes(d: drive.Drive, boot_serial: int = 0) -> [Volume]
+    let starts: [int] = [0]
+    let b = d.read(0, 1)
+    if b.u16(510) == 0xAA55
+        for i in 0..3
+            let p = 446 + i * 16
+            if b[p + 4] != 0 and b[p + 4] != 0xEE
+                starts.add(b.u32(p + 8))
+        if b[446 + 4] == 0xEE
+            let h = d.read(1, 1)
+            if h.text_at(0, 8) == "EFI PART"
+                let count = min(h.u32(80), 128)
+                let size = h.u32(84)
+                let t = d.read(h.u64(72), (count * size + 511) // 512)
+                for i in 0..<count
+                    if t.u64(i * size) != 0
+                        starts.add(t.u64(i * size + 32))
+    let out: [Volume] = []
+    for s in starts
+        if s >= 0 and s < d.sectors()
+            let v = Volume(d, s, false)
+            if v.open()
+                v.writable = boot_serial != 0 and v.serial == boot_serial
+                out.add(v)
+    return out
+
+## Makes an empty file system on a whole disk. Everything on it is lost.
+func format(d: drive.Drive, label: text)
+    let size = d.sectors()
+    var spc = 1
+    while size // spc > 262144
+        spc *= 2
+    let table = (size // spc + 2 + 127) // 128
+    let b = zero_bytes(512)
+    b.copy_from(0, bytes("..xMCODEOS "), 0, 11)
+    b[0] = 0xEB
+    b[1] = 0x58
+    b[2] = 0x90
+    b.set_number(11, 512, 2)
+    b[13] = spc
+    b.set_number(14, 32, 2)
+    b[16] = 2
+    b[21] = 0xF8
+    b.set_number(24, 63, 2)
+    b.set_number(26, 255, 2)
+    b.set_number(32, size, 4)
+    b.set_number(36, table, 4)
+    b.set_number(44, 2, 4)
+    b.set_number(48, 1, 2)
+    b.set_number(50, 6, 2)
+    b[66] = 0x29
+    b.set_number(67, _now() ^ size * 7919, 4)
+    b.copy_from(71, bytes(label.pad_right(11).take(11) + "FAT32   "), 0, 19)
+    b.set_number(510, 0xAA55, 2)
+    let i = zero_bytes(512)
+    i.set_number(0, 0x41615252, 4)
+    i.set_number(484, 0x61417272, 4)
+    i.set_number(488, 0xFFFFFFFF, 4)
+    i.set_number(492, 2, 4)
+    i.set_number(510, 0xAA55, 2)
+    let empty = zero_bytes(65536)
+    var at = 32
+    while at < 32 + 2 * table + spc
+        d.write(at, empty.slice(0, min(128, 32 + 2 * table + spc - at) * 512))
+        at += 128
+    for k in [0, 6]
+        d.write(k, b)
+        d.write(k + 1, i)
+    let t = zero_bytes(512)
+    t.set_number(0, 0x0FFFFFF8, 4)
+    t.set_number(4, 0x0FFFFFFF, 4)
+    t.set_number(8, 0x0FFFFFFF, 4)
+    d.write(32, t)
+    d.write(32 + table, t)
+    let r = zero_bytes(512)
+    r.copy_from(0, bytes(label.pad_right(11).take(11)), 0, 11)
+    r[11] = 8
+    d.write(32 + 2 * table, r)

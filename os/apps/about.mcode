@@ -1,0 +1,64 @@
+## Welcome, and facts about this computer
+use hardware
+use canvas
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../system/storage"
+use "../system/settings"
+use "../drivers/pci"
+
+let version = "1.0"
+type About
+    page = 0
+    func title() -> text = "Welcome to Mcode OS"
+    func tile() -> text = "about"
+    func tick() -> bool = false
+    func closing() -> bool = true
+    func draw(u: ui.Ui)
+        let t = theme.now
+        u.c.gradient(0, 0, u.width, 150, 0.0, canvas.mix(t.window, t.accent, 0.30), t.window)
+        for i in 0..7
+            theme.star(u.c, u.width - 60.0 - i % 4 * 74, 30.0 + i // 4 * 74, 37.0, canvas.alpha(t.accent, 60 - i % 4 * 12), 1.3)
+        theme.star(u.c, 72.0, 76.0, 38.0, t.accent)
+        theme.star(u.c, 72.0, 76.0, 18.0, t.window)
+        u.c.circle(72, 76, 6, t.second)
+        u.title("Mcode OS", 128, 42, 30.0)
+        u.text("Version {version}, written in the language Mcode", 130, 84, 14.0, t.soft)
+        my.page = u.choice(["Start", "This computer", "Keyboard"], my.page, 32, 156, u.width - 64)
+        var y = 212
+        if my.page == 0
+            let items = [("files", "Files", "Documents, pictures and programs, stored on this disk"), ("terminal", "Terminal", "Type 'help' to see all commands"), ("editor", "Text Editor", "Write notes and Mcode programs"), ("windows", "Windows programs", "Double click a simple 64-bit .exe in Files to run it"), ("settings", "Settings", "Colors, wallpaper, screen size and clock")]
+            for (tile, name, about) in items
+                if u.row("go {tile}", 24, y, u.width - 48, 52)
+                    if tile == "windows"
+                        shell.guard(() -> shell.open_file("/Programs"))
+                    else
+                        shell.run_app(tile)
+                theme.tile(u.c, tile, 36, y + 8, 36)
+                u.text(name, 88, y + 8, 14.0, t.text, theme.bold)
+                u.text(about, 88, y + 28, 12.5, t.soft)
+                y += 56
+        else if my.page == 1
+            let up = hardware.ticks() // 1000
+            let rows = [("Processor", hardware.processor_name()), ("Memory", "{storage.size_text(hardware.memory_total())}, {storage.size_text(hardware.memory_used())} in use"), ("Screen", "{hardware.screen_width()} x {hardware.screen_height()}"), ("Disk", "{storage.size_text(storage.total_space())}, {storage.size_text(storage.free_space())} free" + (if storage.state.temporary then " (only in memory)" else "")), ("Running since", "{up // 3600} h {up // 60 % 60} min {up % 60} s"), ("Kernel size", storage.size_text(hardware.kernel_size()))]
+            for (a, b) in rows
+                u.text(a, 40, y, 13.5, t.soft)
+                u.text(b, 190, y, 13.5, t.text, none, "left", u.width - 220)
+                y += 27
+            y += 6
+            u.text("Devices", 40, y, 13.5, t.soft)
+            var x = 190
+            for d in pci.devices.filter(d -> d.what() not in ["Bridge", "Device"])
+                u.text("{d.what()} ({d.name()})", x, y, 12.5, t.text, none, "left", u.width - 220)
+                y += 21
+                if y > u.height - 24
+                    break
+        else
+            let keys = [("Win, or Ctrl + Esc", "Open the start menu"), ("Alt + Tab", "Change to another window"), ("Win + arrow keys", "Put a window to the side, make it large or small"), ("Alt + F4", "Close a window"), ("Win + E / R / I", "Files, terminal, settings"), ("Win + D", "Show the desktop"), ("Ctrl + C, X, V, A, Z", "Copy, cut, paste, select all, undo"), ("Tab, Enter", "Use buttons without the mouse")]
+            for (a, b) in keys
+                u.c.round(36, y - 4, 176, 27, 6.0, t.raised)
+                u.text(a, 48, y, 13.0, t.text, theme.bold)
+                u.text(b, 230, y, 13.5, t.soft)
+                y += 34
+func open() = shell.open(About(), 620, 510, false)

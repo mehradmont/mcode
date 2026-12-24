@@ -1,0 +1,308 @@
+## The mathematics of safe connections: X25519, ChaCha20-Poly1305, AES-GCM and HKDF
+use binary
+use crypto
+
+# ------------------------------------------------ X25519: numbers modulo 2^255 - 19, sixteen parts of 16 bits
+func _carry(o: [int])
+    for i in 0..15
+        o[i] += 65536
+        let c = o[i] >> 16
+        if i < 15
+            o[i + 1] += c - 1
+        else
+            o[0] += 38 * (c - 1)
+        o[i] -= c << 16
+func _add(a: [int], b: [int]) -> [int] = [a[i] + b[i] for i in 0..15]
+func _sub(a: [int], b: [int]) -> [int] = [a[i] - b[i] for i in 0..15]
+func _mul(a: [int], b: [int]) -> [int]
+    let t = list_of(31, 0)
+    for i in 0..15
+        let x = a[i]
+        for j in 0..15
+            t[i + j] += x * b[j]
+    let o = t.take(16)
+    for i in 0..14
+        o[i] += 38 * t[i + 16]
+    _carry(o)
+    _carry(o)
+    return o
+func _swap(p: [int], q: [int], yes: int)
+    for i in 0..15
+        let t = -yes & (p[i] ^ q[i])
+        p[i] = p[i] ^ t
+        q[i] = q[i] ^ t
+func _pack(n: [int]) -> bytes
+    let t = n.copy()
+    repeat 3
+        _carry(t)
+    repeat 2
+        let m = list_of(16, 0)
+        m[0] = t[0] - 0xffed
+        for i in 1..14
+            m[i] = t[i] - 0xffff - (m[i - 1] >> 16 & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        m[15] = t[15] - 0x7fff - (m[14] >> 16 & 1)
+        let b = m[15] >> 16 & 1
+        m[14] = m[14] & 0xffff
+        _swap(t, m, 1 - b)
+    let o = zero_bytes(32)
+    for i in 0..15
+        o.set_number(i * 2, t[i] & 0xffff, 2)
+    return o
+let _base = bytes([9]).plus(zero_bytes(31))
+func x25519(secret: bytes, point: bytes = _base) -> bytes
+    let z = secret.slice(0, 32)
+    z[31] = z[31] & 127 | 64
+    z[0] = z[0] & 248
+    let x = [point.u16(i * 2) for i in 0..15]
+    x[15] = x[15] & 0x7fff
+    var a = list_of(16, 0)
+    var b = x.copy()
+    var c = list_of(16, 0)
+    var d = list_of(16, 0)
+    a[0] = 1
+    d[0] = 1
+    let k = list_of(16, 0)
+    k[0] = 0xdb41
+    k[1] = 1
+    var i = 254
+    while i >= 0
+        let r = z[i >> 3] >> (i & 7) & 1
+        _swap(a, b, r)
+        _swap(c, d, r)
+        var e = _add(a, c)
+        a = _sub(a, c)
+        c = _add(b, d)
+        b = _sub(b, d)
+        d = _mul(e, e)
+        let f = _mul(a, a)
+        a = _mul(c, a)
+        c = _mul(b, e)
+        e = _add(a, c)
+        a = _sub(a, c)
+        b = _mul(a, a)
+        c = _sub(d, f)
+        a = _mul(c, k)
+        a = _add(a, d)
+        c = _mul(c, a)
+        a = _mul(d, f)
+        d = _mul(b, x)
+        b = _mul(e, e)
+        _swap(a, b, r)
+        _swap(c, d, r)
+        i -= 1
+    # divide by c: raise it to p - 2
+    var v = c.copy()
+    var n = 253
+    while n >= 0
+        v = _mul(v, v)
+        if n != 2 and n != 4
+            v = _mul(v, c)
+        n -= 1
+    return _pack(_mul(a, v))
+
+# ------------------------------------------------ ChaCha20 and Poly1305
+func _quarter(s: [int], a: int, b: int, c: int, d: int)
+    var w = s[a]
+    var x = s[b]
+    var y = s[c]
+    var z = s[d]
+    w = w + x & 0xffffffff
+    z = z ^ w
+    z = (z << 16 | z >> 16) & 0xffffffff
+    y = y + z & 0xffffffff
+    x = x ^ y
+    x = (x << 12 | x >> 20) & 0xffffffff
+    w = w + x & 0xffffffff
+    z = z ^ w
+    z = (z << 8 | z >> 24) & 0xffffffff
+    y = y + z & 0xffffffff
+    x = x ^ y
+    x = (x << 7 | x >> 25) & 0xffffffff
+    s[a] = w
+    s[b] = x
+    s[c] = y
+    s[d] = z
+func chacha20(key: bytes, counter: int, nonce: bytes, data: bytes) -> bytes
+    let out = data.slice(0)
+    let start = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574] + [key.u32(i * 4) for i in 0..7] + [counter, nonce.u32(0), nonce.u32(4), nonce.u32(8)]
+    let n = data.length()
+    var at = 0
+    while at < n
+        let s = start.copy()
+        repeat 10
+            _quarter(s, 0, 4, 8, 12)
+            _quarter(s, 1, 5, 9, 13)
+            _quarter(s, 2, 6, 10, 14)
+            _quarter(s, 3, 7, 11, 15)
+            _quarter(s, 0, 5, 10, 15)
+            _quarter(s, 1, 6, 11, 12)
+            _quarter(s, 2, 7, 8, 13)
+            _quarter(s, 3, 4, 9, 14)
+        for i in 0..15
+            let w = s[i] + start[i] & 0xffffffff
+            let p = at + i * 4
+            if p + 4 <= n
+                out.set_number(p, out.u32(p) ^ w, 4)
+            else
+                for k in 0..3
+                    if p + k < n
+                        out[p + k] = out[p + k] ^ (w >> (k * 8) & 255)
+        start[12] = start[12] + 1 & 0xffffffff
+        at += 64
+    return out
+func poly1305(key: bytes, data: bytes) -> bytes
+    let m = 0x3ffffff
+    let r = [key.u32(0) & 0x3ffffff, key.u32(3) >> 2 & 0x3ffff03, key.u32(6) >> 4 & 0x3ffc0ff, key.u32(9) >> 6 & 0x3f03fff, key.u32(12) >> 8 & 0x00fffff]
+    var h0 = 0
+    var h1 = 0
+    var h2 = 0
+    var h3 = 0
+    var h4 = 0
+    let n = data.length()
+    var at = 0
+    while at < n
+        var b = data
+        var p = at
+        var high = 1 << 24
+        if n - at < 16 # the last piece ends with a one
+            b = zero_bytes(16)
+            b.copy_from(0, data, at, n - at)
+            b[n - at] = 1
+            p = 0
+            high = 0
+        h0 += b.u32(p) & m
+        h1 += b.u32(p + 3) >> 2 & m
+        h2 += b.u32(p + 6) >> 4 & m
+        h3 += b.u32(p + 9) >> 6 & m
+        h4 += b.u32(p + 12) >> 8 | high
+        let d0 = h0 * r[0] + (h1 * r[4] + h2 * r[3] + h3 * r[2] + h4 * r[1]) * 5
+        let d1 = h0 * r[1] + h1 * r[0] + (h2 * r[4] + h3 * r[3] + h4 * r[2]) * 5
+        let d2 = h0 * r[2] + h1 * r[1] + h2 * r[0] + (h3 * r[4] + h4 * r[3]) * 5
+        let d3 = h0 * r[3] + h1 * r[2] + h2 * r[1] + h3 * r[0] + h4 * r[4] * 5
+        let d4 = h0 * r[4] + h1 * r[3] + h2 * r[2] + h3 * r[1] + h4 * r[0]
+        h0 = d0 & m
+        let e1 = d1 + (d0 >> 26)
+        h1 = e1 & m
+        let e2 = d2 + (e1 >> 26)
+        h2 = e2 & m
+        let e3 = d3 + (e2 >> 26)
+        h3 = e3 & m
+        let e4 = d4 + (e3 >> 26)
+        h4 = e4 & m
+        h0 += (e4 >> 26) * 5
+        h1 += h0 >> 26
+        h0 = h0 & m
+        at += 16
+    let h = [h0, h1, h2, h3, h4]
+    repeat 2
+        for i in 0..4
+            let c = h[i] >> 26
+            h[i] = h[i] & m
+            if i < 4
+                h[i + 1] += c
+            else
+                h[0] += c * 5
+    # subtract 2^130 - 5 when the number is not smaller
+    let g = h.copy()
+    g[0] += 5
+    for i in 0..3
+        g[i + 1] += g[i] >> 26
+        g[i] = g[i] & m
+    let f = if g[4] >> 26 > 0 then g else h
+    f[4] = f[4] & m
+    let words = [f[0] | f[1] << 26, f[1] >> 6 | f[2] << 20, f[2] >> 12 | f[3] << 14, f[3] >> 18 | f[4] << 8].map(w -> w & 0xffffffff)
+    let o = zero_bytes(16)
+    var c = 0
+    for i in 0..3
+        c += words[i] + key.u32(16 + i * 4)
+        o.set_number(i * 4, c & 0xffffffff, 4)
+        c = c >> 32
+    return o
+
+# ------------------------------------------------ AES-GCM
+func _ghash(h: bytes, data: bytes) -> bytes
+    # a table of h times every power of two, as two halves of 64 bits
+    let hi: [int] = []
+    let lo: [int] = []
+    var vh = h.big(0, 8)
+    var vl = h.big(8, 8)
+    repeat 128
+        hi.add(vh)
+        lo.add(vl)
+        let odd = vl & 1
+        vl = (vl >> 1 & 0x7fffffffffffffff) | (vh & 1) << 63
+        vh = vh >> 1 & 0x7fffffffffffffff
+        if odd == 1
+            vh = vh ^ (0xe1 << 56)
+    var yh = 0
+    var yl = 0
+    for at in 0..<data.length() by 16
+        yh = yh ^ data.big(at, 8)
+        yl = yl ^ data.big(at + 8, 8)
+        var zh = 0
+        var zl = 0
+        for i in 0..63
+            let m = -(yh >> (63 - i) & 1)
+            zh = zh ^ (hi[i] & m)
+            zl = zl ^ (lo[i] & m)
+        for i in 0..63
+            let m = -(yl >> (63 - i) & 1)
+            zh = zh ^ (hi[i + 64] & m)
+            zl = zl ^ (lo[i + 64] & m)
+        yh = zh
+        yl = zl
+    let o = zero_bytes(16)
+    o.set_big(0, yh, 8)
+    o.set_big(8, yl, 8)
+    return o
+func _padded(b: bytes) -> bytes = b.plus(zero_bytes((16 - b.length() % 16) % 16))
+func _counter(nonce: bytes, n: int) -> bytes = nonce.plus(bytes([0, 0, 0, n]))
+
+## Locks data so that nobody can read or change it; the last 16 bytes are the proof.
+func seal(kind: text, key: bytes, nonce: bytes, extra: bytes, data: bytes) -> bytes
+    if kind == "aes"
+        let c = crypto.aes_counter(key, _counter(nonce, 2), data)
+        return c.plus(_aes_proof(key, nonce, extra, c))
+    let c = chacha20(key, 1, nonce, data)
+    return c.plus(_chacha_proof(key, nonce, extra, c))
+## Opens locked data; none when it was changed on its way.
+func unseal(kind: text, key: bytes, nonce: bytes, extra: bytes, data: bytes) -> bytes?
+    let n = data.length() - 16
+    if n < 0
+        return none
+    let c = data.slice(0, n)
+    let proof = if kind == "aes" then _aes_proof(key, nonce, extra, c) else _chacha_proof(key, nonce, extra, c)
+    if not crypto.same(proof, data.slice(n))
+        return none
+    return if kind == "aes" then crypto.aes_counter(key, _counter(nonce, 2), c) else chacha20(key, 1, nonce, c)
+func _aes_proof(key: bytes, nonce: bytes, extra: bytes, c: bytes) -> bytes
+    let h = crypto.aes_counter(key, zero_bytes(16), zero_bytes(16))
+    let sizes = zero_bytes(16)
+    sizes.set_big(0, extra.length() * 8, 8)
+    sizes.set_big(8, c.length() * 8, 8)
+    return crypto.aes_counter(key, _counter(nonce, 1), _ghash(h, _padded(extra).plus(_padded(c)).plus(sizes)))
+func _chacha_proof(key: bytes, nonce: bytes, extra: bytes, c: bytes) -> bytes
+    let sizes = zero_bytes(16)
+    sizes.set_number(0, extra.length(), 8)
+    sizes.set_number(8, c.length(), 8)
+    return poly1305(chacha20(key, 0, nonce, zero_bytes(64)).slice(0, 32), _padded(extra).plus(_padded(c)).plus(sizes))
+
+# ------------------------------------------------ keys from secrets (HKDF with SHA-256)
+func extract(salt: bytes, secret: bytes) -> bytes = crypto.hmac_bytes(salt, secret)
+func expand(secret: bytes, label: text, context: bytes, size: int) -> bytes
+    let l = bytes("tls13 " + label)
+    let info = zero_bytes(2)
+    info.set_big(0, size, 2)
+    info.add(l.length())
+    info.extend_with(l)
+    info.add(context.length())
+    info.extend_with(context)
+    let out = zero_bytes(0)
+    var last = zero_bytes(0)
+    var i = 1
+    while out.length() < size
+        last = crypto.hmac_bytes(secret, last.plus(info).plus(bytes([i])))
+        out.extend_with(last)
+        i += 1
+    return out.slice(0, size)

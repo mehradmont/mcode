@@ -2,6 +2,8 @@ package lang
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -1924,6 +1926,8 @@ func (c *Checker) call(e *ECall, w *Type) *Node {
 			switch fn.Name {
 			case "print", "println", "printf":
 				c.fail(p, "'%s' is not known here\nwrite: say value", fn.Name)
+			case "embed":
+				return c.embed(e)
 			case "input":
 				c.fail(p, "'input' is not known here\nwrite: ask(\"question\")")
 			}
@@ -1983,6 +1987,27 @@ func (c *Checker) call(e *ECall, w *Type) *Node {
 	}
 	f := c.expr(e.Fn, nil)
 	return c.callValue(f, e, p)
+}
+
+// embed("picture.png") puts a file into the program; its value is the bytes.
+func (c *Checker) embed(e *ECall) *Node {
+	if len(e.Args) == 1 {
+		if n := c.expr(e.Args[0].X, tText); n.Op == OText && n.S != "" {
+			f := filepath.Join(filepath.Dir(c.fc.mod.Src.Path), filepath.FromSlash(n.S))
+			if st, err := os.Stat(f); err != nil || st.IsDir() {
+				c.fail(n.Pos, "cannot find the file '%s'\nembed looks for files next to this source file", n.S)
+			}
+			for i, x := range c.Embeds {
+				if x == f {
+					return &Node{Op: OEmbed, I: int64(i), T: tBytes, Pos: e.Pos}
+				}
+			}
+			c.Embeds = append(c.Embeds, f)
+			return &Node{Op: OEmbed, I: int64(len(c.Embeds) - 1), T: tBytes, Pos: e.Pos}
+		}
+	}
+	c.fail(e.Pos, "'embed' needs the name of a file in quotes\nlike this: embed(\"picture.png\")")
+	return nil
 }
 
 func (c *Checker) callValue(f *Node, e *ECall, p Pos) *Node {

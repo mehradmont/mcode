@@ -1,0 +1,1539 @@
+## Windows of Windows programs: messages, menus and the usual controls (what they know as USER)
+use binary
+use canvas
+use hardware
+use "process"
+use "drawing"
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../drivers/input"
+use "../system/storage"
+use "../system/settings"
+
+type Class
+    id: int
+    name: text
+    proc: int
+    style: int = 0
+    brush: int = 0
+    menu: text = ""
+    cursor: int = 0
+type Column(title: text, width: int)
+type Win
+    id: int
+    class: Class
+    thread: process.Thread
+    parent: Win? = none
+    owner: Win? = none
+    kids: [Win] = []
+    x = 0
+    y = 0
+    w = 0
+    h = 0
+    text: text = ""
+    style = 0
+    ex = 0
+    number = 0
+    proc = 0
+    extra: {int: int} = {}
+    names: {text: int} = {}
+    visible = false
+    enabled = true
+    dirty = false
+    surface: canvas.Canvas? = none
+    frame: Frame? = none
+    menu = 0
+    control: text = "" # the kind when the system draws it
+    items: [text] = []
+    data: {int: int} = {}
+    chosen = -1
+    checked = 0
+    low = 0
+    high = 100
+    pos = 0
+    limit = 0
+    font = 0
+    ink = -1
+    paper = -1
+    columns: [Column] = []
+    rows: [[text]] = []
+    from = 0 # selection of a text
+    to = 0
+    asked = false # the program was asked for colors
+    old_text: text = ""
+    func root() -> Win = if my.parent == none then me else my.parent!.root()
+    func shown() -> bool = my.visible and (my.parent == none or my.parent!.shown())
+type Item
+    id: int
+    label: text
+    menu: int = 0
+    line = false
+    checked = false
+    enabled = true
+type Message(window: int, kind: int, w: int, l: int, thread: int)
+type Clock(window: int, id: int, every: int, f: int, thread: int)
+    due = 0
+
+let menu_height = 28
+let _combo = {0x143: 0, 0x144: 2, 0x146: 0xB, 0x147: 8, 0x148: 9, 0x149: 0xA, 0x14A: 1, 0x14B: 4, 0x14E: 6, 0x150: 0x19, 0x151: 0x1A, 0x158: 0x22, 0x14C: 0xF, 0x14D: 0xC}
+let _classes = {"button": 1, "edit": 2, "static": 3, "listbox": 4, "combobox": 5, "msctls_trackbar32": 6, "msctls_progress32": 7, "syslistview32": 8, "scrollbar": 9, "msctls_statusbar32": 10, "richedit20w": 2, "richedit50w": 2, "comboboxex32": 5, "systabcontrol32": 11, "tooltips_class32": 12, "toolbarwindow32": 12, "rebarwindow32": 12, "systreeview32": 12, "msctls_updown32": 12, "syslink": 3, "sysheader32": 12, "sysdatetimepick32": 2}
+
+## The window on the desktop around a window of a program.
+type Frame
+    gui: Gui
+    win: Win
+    window: shell.Window? = none
+    last_x = -1
+    last_y = -1
+    buttons = 0
+    held: {text} = {}
+    was_active = false
+    func title() -> text = my.win.text
+    func tile() -> text = "windows"
+    func closing() -> bool
+        if my.gui.process.ended
+            return true
+        my.gui.post(my.win, 0x10, 0, 0)
+        return false
+    func tick() -> bool
+        let g = my.gui
+        let k = my.window!
+        let on = shell.active() != none and shell.active()!.id == k.id
+        if on != my.was_active
+            my.was_active = on
+            g.post(my.win, 0x06, if on then 1 else 0, 0)
+            if on
+                g.active = my.win.id
+                let f = g.windows.get(g.focus)
+                if f == none or f!.root().id != my.win.id
+                    g.focus = my.win.id
+            else
+                for n in my.held
+                    g.post(g.windows.get(g.focus) or my.win, 0x101, process.key_number(n), 0xC0000001)
+                my.held.clear()
+        if on
+            # keys that went down or up since the last look
+            let now = input.state.held
+            for n in ["shift", "ctrl", "alt"]
+                if n in now and n not in my.held
+                    my.held.add(n)
+                    g.post(g.windows.get(g.focus) or my.win, 0x100, process.key_number(n), 1)
+            for n in my.held.to_list()
+                if n not in now
+                    my.held.remove(n)
+                    g.post(g.windows.get(g.focus) or my.win, 0x101, process.key_number(n), 0xC0000001)
+            let b = input.state.buttons
+            for (bit, up) in [(2, 0x205), (4, 0x208)]
+                if my.buttons & bit != 0 and b & bit == 0
+                    me._mouse(up, my.last_x, my.last_y, 0)
+                    my.buttons = my.buttons & ~bit
+            if b & 4 != 0 and my.buttons & 4 == 0 and k.inside(input.state.x, input.state.y)
+                my.buttons = my.buttons | 4
+                me._mouse(0x207, my.last_x, my.last_y, 0)
+        if k.width != my.win.w or k.height - my.gui.top(my.win) != my.win.h
+            my.win.w = k.width
+            my.win.h = k.height - my.gui.top(my.win)
+            g.make_surface(my.win)
+            g.post(my.win, 0x05, if k.maximized then 2 else 0, my.win.w | my.win.h << 16)
+            return true
+        return false
+    ## Sends a mouse message to the window below the point (or the one that holds the mouse).
+    func _mouse(kind: int, x: int, y: int, wheel: int)
+        let g = my.gui
+        let top = g.top(my.win)
+        var to = g.windows.get(g.capture)
+        if to == none
+            to = g.at(my.win, x, y - top, true)
+        if to == none or not to!.enabled
+            return
+        let k = to!
+        let (ox, oy) = g.offset(k)
+        let keys = (if input.state.buttons & 1 != 0 then 1 else 0) | (if input.state.buttons & 2 != 0 then 2 else 0) | (if input.state.has("shift") then 4 else 0) | (if input.state.has("ctrl") then 8 else 0) | (if input.state.buttons & 4 != 0 then 16 else 0)
+        if kind == 0x20A
+            let w = my.window!
+            g.post(k, kind, keys | (wheel * 120 & 0xffff) << 16, (w.x + x & 0xffff) | (w.y + shell.title_height + y & 0xffff) << 16)
+        else
+            g.post(k, kind, keys, (x - ox & 0xffff) | (y - top - oy & 0xffff) << 16)
+        if kind == 0x201 or kind == 0x203
+            g.cursor_window = k.id
+    func draw(u: ui.Ui)
+        let g = my.gui
+        # programs expect light colors
+        let dark = theme.now.dark
+        let accent = theme.now.accent
+        if dark
+            theme.use_colors(false, accent)
+        try
+            me._draw(u)
+        catch e
+            if dark
+                theme.use_colors(true, accent)
+            fail e
+        if dark
+            theme.use_colors(true, accent)
+    func _draw(u: ui.Ui)
+        let g = my.gui
+        let top = g.top(my.win)
+        if my.win.surface != none
+            let s = my.win.surface!
+            u.c.copy_part(s, 0, 0, s.width, s.height, 0, top)
+        my.used = false
+        g.draw_kids(u, my.win, 0, top)
+        if top > 0
+            me._menu_bar(u)
+        let on_menu = top > 0 and u.y < top
+        if u.x != my.last_x or u.y != my.last_y
+            my.last_x = u.x
+            my.last_y = u.y
+            if u.x >= 0 and not on_menu or g.capture != 0
+                me._mouse(0x200, u.x, u.y, 0)
+        if u.clicked and not on_menu
+            let hit = g.at(my.win, u.x, u.y - top, false)
+            if hit != none and hit!.control == ""
+                u.focus = ""
+                me._mouse(if u.double and hit!.class.style & 8 != 0 then 0x203 else 0x201, u.x, u.y, 0)
+                u.pressed = "client"
+            else if hit != none and hit!.control in ["edit", "area", "list", "table", "combo", "button", "check", "radio"]
+                g.set_focus(hit!.id)
+        if u.released and u.pressed == "client"
+            me._mouse(0x202, u.x, u.y, 0)
+        if u.right and not on_menu
+            my.buttons = my.buttons | 2
+            me._mouse(0x204, u.x, u.y, 0)
+        if u.wheel != 0
+            me._mouse(0x20A, u.x, u.y, u.wheel)
+            u.wheel = 0
+        if u.key != none
+            let k = u.key!
+            let f = g.windows.get(g.focus) or my.win
+            let v = process.key_number(k.name)
+            if v != 0
+                let letter = if k.letter != "" then k.letter.code() else if k.name == "enter" then 13 else if k.name == "backspace" then 8 else if k.name == "tab" then 9 else if k.name == "esc" then 27 else if k.ctrl and k.name.length() == 1 and k.name.is_letter() then k.name.code() - 96 else 0
+                my.held.add(k.name)
+                g.post(f, if k.alt then 0x104 else 0x100, v, 1 | (if k.again then 0x40000000 else 0) | letter << 32)
+            u.take_key()
+        # only parts of the system below the mouse have their own pointer
+        let below = g.at(my.win, u.x, u.y - top, false)
+        if below != none and below!.control == ""
+            u.cursor = g.cursor
+    used = false
+    func _menu_bar(u: ui.Ui)
+        let t = theme.now
+        u.c.fill(0, 0, u.width, menu_height, t.panel)
+        u.c.fill(0, menu_height - 1, u.width, 1, t.line)
+        var x = 6
+        let items = my.gui.menus.get(my.win.menu) or []
+        for (i, m) in items.indexed()
+            let label = m.label.before("\t").replace("&", "")
+            let w = round(theme.font.width(label, 13.0)) + 20
+            if u.area("menu {i}", x, 2, w, menu_height - 5) or (u.over(x, 2, w, menu_height - 5) and u.clicked)
+                let k = my.window!
+                if m.menu != 0
+                    my.gui.post(my.win, 0x117, m.menu, i)
+                    let g = my.gui
+                    let win = my.win
+                    shell.menu(k.x + x, k.y + shell.title_height + menu_height, g.menu_items(m.menu, id -> g.post(win, 0x111, id, 0)))
+                else if m.enabled
+                    my.gui.post(my.win, 0x111, m.id, 0)
+                u.pressed = ""
+            if u.over(x, 2, w, menu_height - 5)
+                u.c.round(x, 3, w, menu_height - 7, 5.0, t.hover)
+            u.text(label, x + 10, 6, 13.0, if m.enabled then t.text else t.faint)
+            x += w
+
+type Gui
+    process: process.Process
+    drawing: drawing.Drawing? = none
+    windows: {int: Win} = {}
+    classes: {text: Class} = {}
+    atoms: {int: Class} = {}
+    menus: {int: [Item]} = {}
+    queue: [Message] = []
+    clocks: [Clock] = []
+    focus = 0
+    active = 0
+    capture = 0
+    cursor: text = "arrow"
+    cursor_window = 0
+    hidden_cursor = 0
+    next = 0x10000
+    quits: {int: int} = {} # thread: code
+    scratch = 0
+    scratch_at = 0
+    func init()
+        my.drawing = drawing.Drawing(my.process, window_canvas: w -> me.canvas_of(w), changed: w -> me.touched(w))
+        for name, k in _classes
+            my.classes[name] = Class(0xC000 + my.classes.length(), name, 0)
+            my.atoms[my.classes[name].id] = my.classes[name]
+        my.process.on_end.add(() -> me.close_all())
+    func close_all()
+        for w in my.windows.values()
+            if w.frame != none and w.frame!.window != none
+                shell.remove(w.frame!.window!)
+        my.windows.clear()
+    func canvas_of(w: int) -> canvas.Canvas?
+        let k = my.windows.get(w)
+        return if k == none then none else k!.surface
+    func touched(w: int) -> int
+        let k = my.windows.get(w)
+        if k != none
+            let f = k!.root().frame
+            if f != none and f!.window != none
+                f!.window!.dirty = true
+        return 0
+    func top(w: Win) -> int = if w.menu != 0 and w.parent == none then menu_height else 0
+    func make_surface(w: Win)
+        if w.control != ""
+            return
+        let b = my.drawing!.brush(w.class.brush)
+        let fill = if b == none then 0xfff0f0f0 else drawing.color(b!.color)
+        w.surface = canvas.new(max(1, w.w), max(1, w.h), fill)
+        w.dirty = true
+        me.touched(w.id)
+    ## Where the window lies inside of its frame.
+    func offset(w: Win) -> (int, int)
+        if w.parent == none
+            return (0, 0)
+        let (x, y) = me.offset(w.parent!)
+        return (x + w.x, y + w.y)
+    func screen_place(w: Win) -> (int, int)
+        let r = w.root()
+        let (x, y) = me.offset(w)
+        if r.frame == none or r.frame!.window == none
+            return (r.x + x, r.y + y + shell.title_height + me.top(r))
+        let k = r.frame!.window!
+        return (k.x + x, k.y + shell.title_height + me.top(r) + y)
+    ## The deepest window at a point; only_own leaves out controls that the system draws.
+    func at(w: Win, x: int, y: int, only_own: bool) -> Win?
+        var i = w.kids.length() - 1
+        while i >= 0
+            let k = w.kids[i]
+            if k.visible and x >= k.x and y >= k.y and x < k.x + k.w and y < k.y + k.h and k.control not in ["group", "none"]
+                if k.control != ""
+                    return if only_own then none else k
+                return me.at(k, x - k.x, y - k.y, only_own)
+            i -= 1
+        return w
+    func post(w: Win, kind: int, a: int, b: int)
+        # many movements become one
+        if kind == 0x200 and not my.queue.is_empty()
+            let l = my.queue[-1]
+            if l.kind == 0x200 and l.window == w.id
+                my.queue.pop()
+        if my.queue.length() < 5000
+            my.queue.add(Message(w.id, kind, a, b, w.thread.id))
+    func notify(w: Win, code: int)
+        if w.parent != none
+            me.post(w.parent!, 0x111, (w.number & 0xffff) | code << 16, w.id)
+    func set_focus(id: int)
+        if my.focus == id
+            return
+        let old = my.windows.get(my.focus)
+        my.focus = id
+        if old != none
+            me.post(old!, 0x08, id, 0)
+            if old!.control in ["edit", "area"]
+                me.notify(old!, 0x200)
+        let new = my.windows.get(id)
+        if new != none
+            me.post(new!, 0x07, 0, 0)
+            if new!.control in ["edit", "area"]
+                me.notify(new!, 0x100)
+    ## Memory for structures that messages point to.
+    func lend(data: bytes) -> int
+        if my.scratch == 0
+            my.scratch = my.process.give(65536)
+        if my.scratch_at + data.length() > 65000
+            my.scratch_at = 0
+        let at = my.scratch + my.scratch_at
+        my.scratch_at += data.length() + 15 & ~15
+        my.process.write(at, data)
+        return at
+    func menu_items(id: int, choose: func(int)) -> [shell.MenuItem]
+        let out: [shell.MenuItem] = []
+        for m in my.menus.get(id) or []
+            if m.line
+                out.add(shell.MenuItem("-", shell.none_))
+            else if m.menu != 0
+                # menus inside of menus follow below their name
+                out.add(shell.MenuItem(m.label.replace("&", ""), shell.none_, "", "", false))
+                for k in me.menu_items(m.menu, choose)
+                    k.label = if k.label == "-" then "-" else "    " + k.label
+                    out.add(k)
+            else
+                out.add(shell.MenuItem(m.label.before("\t").replace("&", ""), () -> choose(m.id), if m.checked then "check" else "", if "\t" in m.label then m.label.after("\t") else "", m.enabled))
+        return out
+
+    # ------------------------------------------------ controls
+    func draw_kids(u: ui.Ui, w: Win, x: int, y: int)
+        for k in w.kids
+            if not k.visible
+                continue
+            let kx = x + k.x
+            let ky = y + k.y
+            if k.control != ""
+                me._control(u, k, kx, ky)
+            else
+                if k.surface != none
+                    let old = u.c.clip(x, y, w.w, w.h)
+                    u.c.copy_part(k.surface!, 0, 0, k.w, k.h, kx, ky)
+                    u.c.unclip(old)
+                me.draw_kids(u, k, kx, ky)
+    func _font(w: Win) -> drawing.Tool = my.drawing!.font(if w.font == 0 then 0x111 else w.font)
+    func _control(u: ui.Ui, w: Win, x: int, y: int)
+        let t = theme.now
+        let id = "c{w.id}"
+        let f = me._font(w)
+        let letters = my.drawing!.letters(f)
+        let ink = if not w.enabled then t.faint else if w.ink >= 0 then drawing.color(w.ink) else t.text
+        if not w.asked
+            w.asked = true
+            me.post(w, 0x7ff1, 0, 0)
+        let high = round(f.size * 1.33)
+        let blocked = u.covered
+        if not w.enabled
+            u.covered = true
+        match w.control
+            "static" ->
+                if w.paper >= 0
+                    u.c.fill(x, y, w.w, w.h, drawing.color(w.paper))
+                let how = w.style & 0x1f
+                let old = u.c.clip(x, y, w.w, w.h)
+                if how in [4, 7, 16, 17, 18] or w.style & 0x1f == 0x10
+                    u.c.fill(x, y, w.w, min(w.h, 2), t.line)
+                else
+                    let show = if w.style & 0x80 != 0 then w.text else w.text.replace("&", "")
+                    var ty = if w.style & 0x200 != 0 then y + (w.h - high) // 2 else y
+                    for l in (if how == 11 or how == 12 or w.style & 0x200 != 0 then [show] else ui.wrap(letters, show.replace("\r", ""), f.size, w.w + 1))
+                        let wide = letters.width(l, f.size)
+                        let right = how == 2 or w.ex & 0x1000 != 0
+                        u.c.text(letters, l, if how == 1 then x + (w.w - wide) / 2 else if right then x + w.w - wide else float(x), ty, f.size, ink)
+                        ty += high
+                u.c.unclip(old)
+                if w.style & 0x100 != 0 and u.area(id, x, y, w.w, w.h)
+                    me.notify(w, 0)
+            "button" ->
+                if u.button(w.text.replace("&", ""), x, y, w.w, w.h, if w.style & 0xf == 1 then "main" else "normal", "", w.enabled, id)
+                    me.set_focus(w.id)
+                    me.notify(w, 0)
+            "check", "radio" ->
+                if w.paper >= 0
+                    u.c.fill(x, y, w.w, w.h, drawing.color(w.paper))
+                if u.area(id, x, y, w.w, w.h, true)
+                    let kind = w.style & 0xf
+                    if kind == 3
+                        w.checked = 1 - min(1, w.checked)
+                    else if kind == 9 and w.parent != none
+                        for k in _group(w)
+                            k.checked = 0
+                        w.checked = 1
+                    me.notify(w, 0)
+                let top = y + (w.h - 18) // 2
+                let on = w.checked != 0
+                if w.control == "check"
+                    u.c.round(x, top, 18, 18, 5.0, if on then t.accent else t.field)
+                    u.c.outline(x, top, 18, 18, 5.0, if on then t.accent else t.soft)
+                    if on
+                        u.icon("check", x + 2, top + 2, 14, t.on_accent)
+                else
+                    u.c.circle(x + 9, top + 9, 9, if on then t.accent else t.soft)
+                    u.c.circle(x + 9, top + 9, if on then 4 else 8, if on then t.on_accent else t.field)
+                u.c.text(letters, letters.shorten(w.text.replace("&", ""), f.size, w.w - 25.0), x + 25.0, y + (w.h - high) // 2, f.size, ink)
+            "group" ->
+                u.c.outline(x, y + 8, w.w, w.h - 8, 7.0, t.line)
+                let wide = round(letters.width(w.text, f.size)) + 12
+                u.c.fill(x + 10, y, wide, high, if w.parent!.surface != none then w.parent!.surface!.pixel(w.x + 12, w.y + 2) else t.window)
+                u.c.text(letters, w.text.replace("&", ""), x + 16.0, y, f.size, ink)
+            "edit" ->
+                if my.focus == w.id and u.focus != id and u.active
+                    u.focus = id
+                    if id not in u.fields
+                        u.fields[id] = ui.FieldState(w.text.length(), w.text.length())
+                else if my.focus != w.id and u.focus == id
+                    u.focus = ""
+                let shift = u.key
+                let new = u.field(id, w.text, x, y, w.w, "", w.style & 0x20 != 0, w.h)
+                let s = u.fields[id]
+                w.from = min(s.cursor, s.anchor)
+                w.to = max(s.cursor, s.anchor)
+                if new != w.text and w.style & 0x800 == 0 and (w.limit <= 0 or new.length() <= w.limit)
+                    w.text = if w.style & 0x2000 != 0 then new.chars().filter(c -> c.is_digit()).join("") else if w.style & 8 != 0 then new.upper() else new
+                    me.notify(w, 0x400)
+                    me.notify(w, 0x300)
+                if u.submitted == id
+                    me.post(w, 0x100, 13, 1)
+                    me.post(w, 0x101, 13, 0xC0000001)
+            "area" -> me._area(u, w, x, y, letters, f.size)
+            "list" ->
+                u.c.fill(x, y, w.w, w.h, if w.paper >= 0 then drawing.color(w.paper) else t.field)
+                u.c.outline(x, y, w.w, w.h, 5.0, t.line)
+                let line = high + 6
+                let at = u.scroll(id, x, y, w.w, w.h, w.items.length() * line + 6)
+                let old = u.c.clip(x + 1, y + 1, w.w - 2, w.h - 2)
+                for (i, l) in w.items.indexed()
+                    let ty = y + 3 + i * line - at
+                    if ty + line < y or ty > y + w.h
+                        continue
+                    if u.y >= y and u.y < y + w.h and u.row("{id} {i}", x + 3, ty, w.w - 18, line, i == w.chosen)
+                        w.chosen = i
+                        me.set_focus(w.id)
+                        me.notify(w, 1)
+                    else if i == w.chosen
+                        u.c.round(x + 3, ty, w.w - 18, line, 6.0, t.select)
+                    if u.double and u.over(x, ty, w.w, line)
+                        me.notify(w, 2)
+                    u.c.text(letters, l, x + 9.0, ty + 3, f.size, ink)
+                u.c.unclip(old)
+                if my.focus == w.id and u.active and u.key != none and u.key!.name in ["up", "down"] and not w.items.is_empty()
+                    w.chosen = clamp(w.chosen + (if u.key!.name == "up" then -1 else 1), 0, w.items.length() - 1)
+                    u.take_key()
+                    me.notify(w, 1)
+                    u.scroll_to(id, w.chosen * line, (w.chosen + 1) * line + 6, w.h)
+            "combo" ->
+                let h = high + 12
+                if u.button("", x, y, w.w, h, "normal", "", w.enabled, id)
+                    me.set_focus(w.id)
+                    let k = u
+                    let r = w.root().frame!.window!
+                    shell.menu(r.x + x, r.y + shell.title_height + y + h, [shell.MenuItem(l, () -> me._choose(w, i), if i == w.chosen then "check" else "") for i, l in w.items.indexed()])
+                let show = if w.chosen >= 0 and w.chosen < w.items.length() then w.items[w.chosen] else w.text
+                u.c.text(letters, letters.shorten(show, f.size, w.w - 36.0), x + 10.0, y + 6, f.size, ink)
+                u.icon("chevron-down", x + w.w - 24, y + (h - 14) // 2, 14, t.soft)
+            "track" ->
+                let v = u.slider(id, (w.pos - w.low) / max(1, w.high - w.low), x + 10, y + (w.h - 24) // 2, w.w - 20)
+                let new = w.low + round(v * (w.high - w.low))
+                if new != w.pos
+                    w.pos = new
+                    if w.parent != none
+                        me.post(w.parent!, if w.style & 2 != 0 then 0x115 else 0x114, 5 | (new & 0xffff) << 16, w.id)
+            "progress" -> u.progress((w.pos - w.low) / max(1, w.high - w.low), x, y + max(0, (w.h - 10) // 2), w.w, min(w.h, 10))
+            "status" ->
+                u.c.fill(x, y, w.w, w.h, t.panel)
+                u.c.fill(x, y, w.w, 1, t.line)
+                u.c.text(theme.font, w.text, x + 10.0, y + 5, 12.5, t.soft)
+            "table" -> me._table(u, w, x, y, letters, f.size)
+            else -> pass
+        u.covered = blocked
+    func _choose(w: Win, i: int)
+        w.chosen = i
+        me.notify(w, 1)
+        me.notify(w, 9)
+        me.touched(w.id)
+    ## A field with many lines.
+    func _area(u: ui.Ui, w: Win, x: int, y: int, f: canvas.Font, size: float)
+        let t = theme.now
+        let id = "c{w.id}"
+        let high = round(size * 1.4)
+        u.c.fill(x, y, w.w, w.h, if w.paper >= 0 then drawing.color(w.paper) else t.field)
+        let on = my.focus == w.id and u.active
+        u.c.outline(x, y, w.w, w.h, 5.0, if on then t.accent else t.line)
+        let content = w.text.replace("\r", "")
+        # lines as they are seen: where they begin and what they hold
+        let lines: [(int, text)] = []
+        var at = 0
+        for l in content.split("\n")
+            var rest = l
+            while true
+                var n = if f.width(rest, size) <= w.w - 26 then rest.length() else max(1, f.fit(rest, size, w.w - 26.0))
+                if n < rest.length()
+                    let space = rest.take(n).find_last(" ")
+                    if space != none and space! > 0
+                        n = space! + 1
+                lines.add((at, rest.take(n)))
+                at += n
+                rest = rest.drop(n)
+                if rest == ""
+                    break
+            at += 1
+        let top = u.scroll(id, x, y, w.w, w.h, lines.length() * high + 12)
+        w.from = clamp(w.from, 0, content.length())
+        w.to = clamp(w.to, 0, content.length())
+        func line_of(p: int) -> int
+            var i = lines.length() - 1
+            while i > 0 and lines[i].0 > p
+                i -= 1
+            return i
+        func place(px: int, py: int) -> int
+            let i = clamp((py - y - 6 + top) // high, 0, lines.length() - 1)
+            return lines[i].0 + min(lines[i].1.length(), f.fit(lines[i].1, size, px - x - 8.0 + size * 0.25))
+        if u.over(x, y, w.w - 14, w.h)
+            u.cursor = "text"
+            if u.clicked
+                me.set_focus(w.id)
+                w.to = place(u.x, u.y)
+                if not input.state.has("shift")
+                    w.from = w.to
+                u.pressed = id + "t"
+        if u.pressed == id + "t" and u.down
+            w.to = place(u.x, u.y)
+        if on and u.key != none
+            let k = u.key!
+            let a = min(w.from, w.to)
+            let b = max(w.from, w.to)
+            var new = content
+            var to = w.to
+            var used = true
+            let c = k.combo().replace("shift+", "")
+            if k.letter != "" or c == "enter" or c == "tab"
+                let s = if c == "enter" then "\n" else if c == "tab" then "\t" else k.letter
+                new = content.take(a) + s + content.drop(b)
+                to = a + 1
+                w.from = to
+            else
+                match c
+                    "backspace" ->
+                        let from = if a < b then a else max(0, a - 1)
+                        new = content.take(from) + content.drop(b)
+                        to = from
+                        w.from = to
+                    "delete" ->
+                        new = content.take(a) + content.drop(if a < b then b else b + 1)
+                        to = a
+                        w.from = to
+                    "left" -> to = max(0, to - 1)
+                    "right" -> to = min(content.length(), to + 1)
+                    "ctrl+left" -> to = ui.word_left(content, to)
+                    "ctrl+right" -> to = ui.word_right(content, to)
+                    "up", "down", "page up", "page down" ->
+                        let i = line_of(to)
+                        let step = match c
+                            "up" -> -1
+                            "down" -> 1
+                            "page up" -> -(w.h // high)
+                            else -> w.h // high
+                        let j = clamp(i + step, 0, lines.length() - 1)
+                        to = lines[j].0 + min(lines[j].1.length(), to - lines[i].0)
+                    "home" -> to = lines[line_of(to)].0
+                    "end" ->
+                        let l = lines[line_of(to)]
+                        to = l.0 + l.1.length()
+                    "ctrl+home" -> to = 0
+                    "ctrl+end" -> to = content.length()
+                    "ctrl+a" ->
+                        w.from = 0
+                        to = content.length()
+                    "ctrl+c", "ctrl+x" ->
+                        ui.clipboard.value = content.slice(a, b)
+                        if c == "ctrl+x"
+                            new = content.take(a) + content.drop(b)
+                            to = a
+                            w.from = to
+                    "ctrl+v" ->
+                        let p = ui.clipboard.value.replace("\r", "")
+                        new = content.take(a) + p + content.drop(b)
+                        to = a + p.length()
+                        w.from = to
+                    "ctrl+z" ->
+                        new = w.old_text
+                        to = new.length()
+                        w.from = to
+                    else -> used = false
+                if c in ["left", "right", "up", "down", "home", "end", "ctrl+left", "ctrl+right", "ctrl+home", "ctrl+end", "page up", "page down"] and not k.shift
+                    w.from = to
+            if used
+                u.take_key()
+                u.change()
+                if new != content and w.style & 0x800 == 0
+                    w.old_text = content
+                    w.text = new.replace("\n", "\r\n")
+                    w.checked = 1
+                    me.notify(w, 0x400)
+                    me.notify(w, 0x300)
+                w.to = to
+                let i = line_of(min(to, content.length()))
+                u.scroll_to(id, i * high, (i + 1) * high + 14, w.h)
+                return
+        let old = u.c.clip(x + 1, y + 1, w.w - 2, w.h - 2)
+        let a = min(w.from, w.to)
+        let b = max(w.from, w.to)
+        for (i, l) in lines.indexed()
+            let ty = y + 6 + i * high - top
+            if ty + high < y or ty > y + w.h
+                continue
+            if a < b and a <= l.0 + l.1.length() and b >= l.0 and on
+                let from = f.width(l.1.take(max(0, a - l.0)), size)
+                let to = f.width(l.1.take(clamp(b - l.0, 0, l.1.length())), size)
+                u.c.fill(x + 8 + round(from), ty, max(3, round(to - from)), high, t.select)
+            u.c.text(f, l.1, x + 8.0, ty, size, if w.ink >= 0 then drawing.color(w.ink) else t.text)
+        if on and (hardware.ticks() - u.blink) % 1060 < 530
+            let i = line_of(w.to)
+            u.c.fill(x + 8 + round(f.width(lines[i].1.take(w.to - lines[i].0), size)), y + 6 + i * high - top, 2, high - 2, t.accent)
+            u.focus = id
+        u.c.unclip(old)
+    func _table(u: ui.Ui, w: Win, x: int, y: int, f: canvas.Font, size: float)
+        let t = theme.now
+        let id = "c{w.id}"
+        let high = round(size * 1.33) + 8
+        u.c.fill(x, y, w.w, w.h, t.field)
+        let old = u.c.clip(x, y, w.w, w.h)
+        let at = u.scroll(id, x, y + high, w.w, w.h - high, w.rows.length() * high + 4)
+        let inner = u.c.clip(x, y + high, w.w, w.h - high)
+        for (i, r) in w.rows.indexed()
+            let ty = y + high + i * high - at
+            if ty + high < y + high or ty > y + w.h
+                continue
+            if u.y >= y + high and u.area("{id} {i}", x + 2, ty, w.w - 16, high)
+                w.chosen = i
+                me.set_focus(w.id)
+                me._table_event(w, -101, i, 0)
+            if u.y >= y + high and u.double and u.over(x, ty, w.w - 16, high)
+                me._table_event(w, -3, i, 0)
+            if i == w.chosen
+                u.c.fill(x + 1, ty, w.w - 2, high, t.select)
+            else if u.y >= y + high and u.over(x, ty, w.w - 16, high)
+                u.c.fill(x + 1, ty, w.w - 2, high, canvas.alpha(t.hover, 120))
+            var cx = x
+            for (k, c) in w.columns.indexed()
+                if k < r.length()
+                    u.c.text(f, f.shorten(r[k], size, c.width - 14.0), cx + 8.0, ty + 4, size, t.text)
+                cx += c.width
+            u.c.fill(x, ty + high - 1, w.w, 1, canvas.alpha(t.line, 120))
+        u.c.unclip(inner)
+        u.c.fill(x, y, w.w, high, t.panel)
+        var cx = x
+        for (k, c) in w.columns.indexed()
+            if u.area("{id} h{k}", cx, y, c.width, high)
+                me._table_event(w, -108, -1, k)
+            if u.over(cx, y, c.width, high)
+                u.c.fill(cx, y, c.width, high, t.hover)
+            u.c.text(theme.bold, theme.bold.shorten(c.title, size, c.width - 14.0), cx + 8.0, y + 4, size, t.soft)
+            cx += c.width
+            u.c.fill(cx - 1, y + 5, 1, high - 10, t.line)
+        u.c.fill(x, y + high - 1, w.w, 1, t.line)
+        if my.focus == w.id and u.active and u.key != none and u.key!.name in ["up", "down"] and not w.rows.is_empty()
+            w.chosen = clamp(w.chosen + (if u.key!.name == "up" then -1 else 1), 0, w.rows.length() - 1)
+            u.take_key()
+            u.scroll_to(id, w.chosen * high, (w.chosen + 1) * high + 4, w.h - high)
+            me._table_event(w, -101, w.chosen, 0)
+        u.c.unclip(old)
+        u.c.outline(x, y, w.w, w.h, 3.0, t.line)
+    func _table_event(w: Win, code: int, row: int, column: int)
+        if w.parent == none
+            return
+        let b = zero_bytes(72)
+        b.set_number(0, w.id, 8)
+        b.set_number(8, w.number, 8)
+        b.set_number(16, code, 4)
+        b.set_number(24, row, 4)
+        b.set_number(28, column, 4)
+        b.set_number(32, if code == -101 then 3 else 0, 4)
+        b.set_number(40, if code == -101 then 8 else 0, 4)
+        me.post(w.parent!, 0x4E, w.number, me.lend(b))
+
+    # ------------------------------------------------ messages to controls
+    func _message(w: Win, m: int, a: int, b: int) -> int
+        let p = my.process
+        func give(t: text) -> int = p.put_wide(b, t, 32000)
+        func row() -> int = p.get(b + 4, 4)
+        me.touched(w.id)
+        match m
+            0x0C ->
+                me._set_text(w, p.wide_at(b))
+                return 1
+            0x0D -> return p.put_wide(b, w.text, a)
+            0x0E -> return process.wide(w.text).length()
+            0x30 ->
+                w.font = a
+                return 0
+            0x31 -> return w.font
+            0x87 -> return if w.control in ["edit", "area"] then 0x89 else 0
+            0xF0 -> return w.checked
+            0xF1 ->
+                w.checked = a
+                return 0
+            0xF5 ->
+                me.notify(w, 0)
+                return 0
+            else -> pass
+        match w.control
+            "edit", "area" ->
+                match m
+                    0xB0 -> return (w.from & 0xffff) | (w.to & 0xffff) << 16
+                    0xB1 ->
+                        w.from = if a < 0 or a > 0x7fffffff then w.text.length() else a
+                        w.to = if b < 0 or b > 0x7fffffff then w.text.length() else b
+                        let f = w.root().frame
+                        if f != none and f!.window != none
+                            f!.window!.ui.fields["c{w.id}"] = ui.FieldState(w.to, w.from)
+                    0xC2 ->
+                        let t = w.text.replace("\r", "")
+                        let new = p.wide_at(b).replace("\r", "")
+                        let i = min(w.from, w.to)
+                        w.text = t.take(i) + new + t.drop(max(w.from, w.to))
+                        if w.control == "area"
+                            w.text = w.text.replace("\n", "\r\n")
+                        w.from = i + new.length()
+                        w.to = w.from
+                    0xC5, 0x435 -> w.limit = a
+                    0xBA -> return w.text.count("\n") + 1
+                    0xCF ->
+                        w.style = if a != 0 then w.style | 0x800 else w.style & ~0x800
+                        return 1
+                    0xB8 -> return w.checked
+                    0xB9 -> w.checked = a
+                    else -> pass
+            "list", "combo" ->
+                # both speak the same language with other numbers
+                let k = if w.control == "list" then m - 0x180 else _combo.get(m) or -1
+                match k
+                    0 ->
+                        w.items.add(p.wide_at(b))
+                        if w.control == "list" and w.style & 2 != 0 or w.control == "combo" and w.style & 0x100 != 0
+                            let t = w.items[-1]
+                            w.items = w.items.sort_by(i -> i.lower())
+                            return w.items.index_of(t)
+                        return w.items.length() - 1
+                    1 ->
+                        let i = if a < 0 or a > w.items.length() then w.items.length() else a
+                        w.items.insert(i, p.wide_at(b))
+                        return i
+                    2 ->
+                        if a >= 0 and a < w.items.length()
+                            w.items.remove_at(a)
+                            if w.chosen >= w.items.length()
+                                w.chosen = -1
+                        return w.items.length()
+                    4 ->
+                        w.items.clear()
+                        w.data.clear()
+                        w.chosen = -1
+                    6 ->
+                        w.chosen = if a & 0xffffffff < w.items.length() then a & 0xffffffff else -1
+                        return w.chosen
+                    8 -> return w.chosen
+                    9 -> return if a < 0 or a >= w.items.length() then -1 else give(w.items[a])
+                    0xA -> return if a < 0 or a >= w.items.length() then -1 else process.wide(w.items[a]).length()
+                    0xB -> return w.items.length()
+                    0xC, 0xF, 0x22 ->
+                        let t = p.wide_at(b).lower()
+                        return w.items.find_index(i -> if k == 0x22 then i.lower() == t else i.lower().starts_with(t)) or -1
+                    0x19 -> return w.data.get(a) or 0
+                    0x1A -> w.data[a] = b
+                    else -> pass
+            "track" ->
+                match m
+                    0x400 -> return w.pos
+                    0x401 -> return w.low
+                    0x402 -> return w.high
+                    0x405 -> w.pos = clamp(b, w.low, w.high)
+                    0x406 ->
+                        w.low = b & 0xffff
+                        w.high = b >> 16 & 0xffff
+                    0x407 -> w.low = b
+                    0x408 -> w.high = b
+                    else -> pass
+            "progress" ->
+                let old = w.pos
+                match m
+                    0x401 ->
+                        w.low = b & 0xffff
+                        w.high = b >> 16 & 0xffff
+                    0x402 -> w.pos = a & 0xffffffff
+                    0x403 -> w.pos += a
+                    0x405 -> w.pos = if w.pos + 10 > w.high then w.low else w.pos + 10
+                    0x406 ->
+                        w.low = a
+                        w.high = b
+                    0x408 -> return w.pos
+                    else -> pass
+                return old
+            "status" ->
+                if m == 0x40B or m == 0x401
+                    w.text = p.wide_at(b)
+                return 1
+            "table" ->
+                match m - 0x1000
+                    4 -> return w.rows.length()
+                    8 ->
+                        if a < w.rows.length()
+                            w.rows.remove_at(a)
+                            w.chosen = -1
+                        return 1
+                    9 ->
+                        w.rows.clear()
+                        w.chosen = -1
+                        return 1
+                    12 -> return if w.chosen > a or a < 0 or a == 0xffffffff then w.chosen else -1
+                    28 ->
+                        if a >= w.columns.length()
+                            return 0
+                        w.columns.remove_at(a)
+                        return 1
+                    29 -> return if a < w.columns.length() then w.columns[a].width else 0
+                    30 ->
+                        if a < w.columns.length()
+                            let v = b & 0xffffffff
+                            let f = me._font(w)
+                            let l = my.drawing!.letters(f)
+                            let best = round(max(theme.bold.width(w.columns[a].title, f.size), w.rows.take(200).map(r -> if a < r.length() then l.width(r[a], f.size) else 0.0).max() or 0.0)) + 24
+                            w.columns[a] = Column(w.columns[a].title, if v > 0x7fffffff or v == 0 then best else v)
+                        return 1
+                    43 ->
+                        if p.get(b + 12, 4) & 2 != 0
+                            w.chosen = a
+                        else if p.get(b + 16, 4) & 2 != 0 and (a == w.chosen or a < 0)
+                            w.chosen = -1
+                        return 1
+                    44 -> return if a == w.chosen then b & 3 else 0
+                    77, 7 ->
+                        let i = min(row(), w.rows.length())
+                        w.rows.insert(i, [p.wide_at(p.get(b + 24))])
+                        return i
+                    97, 27 ->
+                        w.columns.insert(min(a, w.columns.length()), Column(p.wide_at(p.get(b + 16)), if p.get(b, 4) & 2 != 0 then p.get(b + 8, 4) else 100))
+                        return a
+                    95 ->
+                        if a < w.columns.length()
+                            if p.get(b, 4) & 4 != 0
+                                p.put_wide(p.get(b + 16), w.columns[a].title, p.get(b + 24, 4))
+                            p.put(b + 8, w.columns[a].width, 4)
+                            return 1
+                        return 0
+                    116, 46, 76 ->
+                        let i = if m - 0x1000 == 76 then row() else a
+                        let k = p.get(b + 8, 4)
+                        if i < w.rows.length()
+                            while w.rows[i].length() <= k
+                                w.rows[i].add("")
+                            w.rows[i][k] = p.wide_at(p.get(b + 24))
+                        return 1
+                    115 ->
+                        let k = p.get(b + 8, 4)
+                        if a < w.rows.length() and k < w.rows[a].length()
+                            return p.put_wide(p.get(b + 24), w.rows[a][k], p.get(b + 32, 4))
+                        return 0
+                    else -> pass
+            else -> pass
+        return 0
+    func _set_text(w: Win, t: text)
+        w.text = t
+        if w.control in ["edit", "area"]
+            w.from = 0
+            w.to = 0
+            let f = w.root().frame
+            if f != none and f!.window != none
+                f!.window!.ui.fields.remove("c{w.id}")
+            me.notify(w, 0x400)
+            me.notify(w, 0x300)
+        me.touched(w.id)
+
+    # ------------------------------------------------ what programs ask for
+    func _name(v: int) -> text = if v > 0 and v < 65536 then "#{v}" else my.process.wide_at(v)
+    func _class(v: int) -> Class? = if v > 0 and v < 65536 then my.atoms.get(v) else my.classes.get(my.process.wide_at(v).lower())
+    func _create(t: process.Thread, ex: int, class: Class, title: text, style: int, x: int, y: int, w: int, h: int, parent: Win?, menu: int) -> int
+        my.next += 2
+        let k = Win(my.next, class, t)
+        k.text = title
+        k.style = style
+        k.ex = ex
+        k.proc = class.proc
+        k.visible = style & 0x10000000 != 0 and style & 0x40000000 != 0
+        k.enabled = style & 0x08000000 == 0
+        if class.proc == 0
+            let kind = style & 0xf
+            k.control = match _classes.get(class.name) or 0
+                1 -> if kind == 7 then "group" else if kind in [2, 3, 5, 6] then "check" else if kind in [4, 9] then "radio" else "button"
+                2 -> if style & 4 != 0 then "area" else "edit"
+                3 -> "static"
+                4 -> "list"
+                5 -> "combo"
+                6 -> "track"
+                7 -> "progress"
+                8 -> "table"
+                10 -> "status"
+                else -> "none"
+        k.w = max(0, w)
+        k.h = max(0, h)
+        if parent != none and style & 0x40000000 != 0
+            k.parent = parent
+            k.number = menu
+            k.x = x
+            k.y = y
+            if k.control == "status"
+                k.h = 26
+                k.w = parent!.w
+                k.y = parent!.h - 26
+            parent!.kids.add(k)
+            me.make_surface(k)
+        else
+            k.owner = parent
+            k.menu = menu
+            if menu == 0 and class.menu != ""
+                k.menu = 0
+            let near = x == -0x80000000 or x == 0x80000000
+            k.x = if near then -1 else x
+            k.y = if near then -1 else y
+            if w == -0x80000000 or w == 0x80000000 or w <= 0
+                k.w = 760
+                k.h = 520
+            else if h == -0x80000000 or h == 0x80000000
+                k.h = 520
+            k.h = max(20, k.h - shell.title_height - me.top(k))
+            k.frame = Frame(me, k)
+            me.make_surface(k)
+        my.windows[k.id] = k
+        return k.id
+    func _show(w: Win, how: int) -> int
+        var r = 0
+        let on = how != 0
+        if w.parent != none
+            if w.visible != on
+                w.visible = on
+                w.dirty = on
+                r = 1
+                me.touched(w.id)
+            return r
+        let f = w.frame!
+        if on and f.window == none
+            let k = shell.open(f, w.w, w.h + me.top(w), w.style & 0x40000 != 0, w.style & 0x80000000 != 0 and w.owner != none)
+            f.window = k
+            k.least_width = 120
+            k.least_height = 60
+            if w.x >= 0 and not (w.x == 0 and w.y == 0)
+                shell.place(k, clamp(w.x, 0, max(0, shell.state.width - 60)), clamp(w.y, 0, max(0, shell.work_height() - 60)))
+            if k.width != w.w or k.height - me.top(w) != w.h
+                w.w = k.width
+                w.h = k.height - me.top(w)
+                me.make_surface(w)
+            r = 7
+            my.active = w.id
+            f.was_active = true
+            if my.focus == 0 or my.windows.get(my.focus) == none
+                my.focus = w.id
+        else if not on and f.window != none
+            shell.remove(f.window!)
+            f.window = none
+            r = 1
+        if on and not w.visible
+            r = r | 1
+        w.visible = on
+        if on and f.window != none
+            let k = f.window!
+            if how in [6, 2, 7, 11]
+                shell.minimize(k)
+            else if how == 3 and not k.maximized
+                shell.maximize(k)
+            else if how in [9, 1, 5] and (k.minimized or (k.maximized and how != 5))
+                if k.minimized
+                    shell.focus(k)
+                else if how == 9
+                    shell.maximize(k)
+        w.dirty = on
+        return r
+    func _move(w: Win, x: int, y: int, wide: int, high: int, flags: int) -> int
+        var r = 0
+        if w.parent != none
+            if flags & 2 == 0 and (x != w.x or y != w.y)
+                w.x = x
+                w.y = y
+                r = 1
+            if flags & 1 == 0 and (wide != w.w or high != w.h)
+                w.w = max(0, wide)
+                w.h = max(0, high)
+                me.make_surface(w)
+                r = r | 2
+            if r != 0
+                me.touched(w.id)
+            return r
+        let k = w.frame!.window
+        if flags & 1 == 0
+            let nh = high - shell.title_height - me.top(w)
+            if k != none and wide >= shell.state.width and high >= shell.state.height - 10
+                if not k!.maximized
+                    k!.resizable = true
+                    shell.maximize(k!)
+            else
+                if k != none
+                    if k!.maximized
+                        shell.maximize(k!)
+                    shell.resize(k!, wide, max(20, nh + me.top(w)))
+                    w.w = k!.width
+                    w.h = k!.height - me.top(w)
+                else
+                    w.w = max(1, wide)
+                    w.h = max(1, nh)
+                me.make_surface(w)
+                r = 2
+        if flags & 2 == 0
+            w.x = x
+            w.y = y
+            if k != none and not k!.maximized
+                shell.place(k!, clamp(x, -200, shell.state.width - 40), clamp(y, 0, shell.work_height() - 40))
+            r = r | 1
+        return r
+    func _destroy(w: Win)
+        for k in w.kids.copy()
+            me._destroy(k)
+        if w.parent != none
+            w.parent!.kids.remove_if(k -> k.id == w.id)
+            me.touched(w.parent!.id)
+        if w.frame != none and w.frame!.window != none
+            shell.remove(w.frame!.window!)
+        my.windows.remove(w.id)
+        my.clocks.remove_if(c -> c.window == w.id)
+        my.queue.remove_if(m -> m.window == w.id)
+        if my.focus == w.id
+            my.focus = 0
+        if my.capture == w.id
+            my.capture = 0
+    ## The next message for a thread: 1 found, 0 nothing yet.
+    func _next(t: process.Thread, at: int, window: int, low: int, high: int, remove: bool) -> bool
+        let p = my.process
+        func put(w: int, kind: int, a: int, b: int)
+            let m = zero_bytes(48)
+            m.set_number(0, w, 8)
+            m.set_number(8, kind, 4)
+            m.set_number(16, a, 8)
+            m.set_number(24, b, 8)
+            m.set_number(32, hardware.ticks(), 4)
+            m.set_number(36, input.state.x, 4)
+            m.set_number(40, input.state.y, 4)
+            p.write(at, m)
+        func fits(w: int, kind: int) -> bool = (window == 0 or window == w) and (high == 0 or (kind >= low and kind <= high) or kind == 0x7ff1)
+        for (i, m) in my.queue.indexed()
+            if m.thread == t.id and fits(m.window, m.kind)
+                put(m.window, m.kind, m.w, m.l)
+                if remove or m.kind == 0x7ff1
+                    my.queue.remove_at(i)
+                return true
+        if t.id in my.quits
+            put(0, 0x12, my.quits[t.id], 0)
+            if remove
+                my.quits.remove(t.id)
+            return true
+        for w in my.windows.values()
+            if w.dirty and w.surface != none and w.thread.id == t.id and w.shown() and fits(w.id, 15)
+                put(w.id, 15, 0, 0)
+                return true
+        let now = hardware.ticks()
+        for c in my.clocks
+            if c.thread == t.id and now >= c.due and fits(c.window, 0x113)
+                if remove
+                    c.due = now + c.every
+                put(c.window, 0x113, c.id, c.f)
+                return true
+        return false
+    func _wait_message(t: process.Thread, at: int, window: int, low: int, high: int, remove: bool, idle: bool) -> int?
+        # a waiting program must not look at every window a thousand times a second
+        if my.queue.is_empty() and hardware.ticks() == my._looked
+            return none
+        my._looked = hardware.ticks()
+        return if me._next(t, at, window, low, high, remove) then 1 else none
+    _looked = 0
+    func _get(t: process.Thread, w: Win?, what0: int, x: int, y: int) -> int
+        let what = if what0 > 0x7fffffff then what0 - 0x100000000 else what0
+        if w == none
+            match what
+                0x1009 -> return if shell.active() != none and my.windows.get(my.active) != none then my.active else 0
+                0x100A -> return my.focus
+                0x100B -> return my.capture
+                0x1012 ->
+                    let c = me._class(x)
+                    let name = if y == 0 then "" else my.process.wide_at(y)
+                    for k in my.windows.values()
+                        if k.parent == none and (x == 0 or (c != none and k.class.id == c!.id)) and (y == 0 or k.text == name)
+                            return k.id
+                    return 0
+                else -> return 0
+        let k = w!
+        match what
+            -4 -> return k.proc
+            -6 -> return my.process.exe!.base
+            -8 -> return if k.parent != none then k.parent!.id else if k.owner != none then k.owner!.id else 0
+            -12 -> return k.number
+            -16 -> return (k.style & ~0x18000000) | (if k.visible then 0x10000000 else 0) | (if k.enabled then 0 else 0x08000000)
+            -20 -> return k.ex
+            -21 -> return k.extra.get(-21) or 0
+            0x1000 -> return if k.parent != none then k.parent!.id else if k.owner != none then k.owner!.id else 0
+            0x1001 -> return k.root().id
+            0x1002 -> return if k.owner == none then 0 else k.owner!.id
+            0x1003 ->
+                my.process.put_wide(x, k.class.name, 120)
+                return 1
+            0x1004 -> return if k.shown() then 1 else 0
+            0x1005 -> return if k.enabled then 1 else 0
+            0x1006 -> return k.thread.id
+            0x1007 -> return if k.frame != none and k.frame!.window != none and k.frame!.window!.minimized then 1 else 0
+            0x1008 -> return if k.frame != none and k.frame!.window != none and k.frame!.window!.maximized then 1 else 0
+            0x100C -> return 1
+            0x100D ->
+                if k.parent == none
+                    return 0
+                let i = k.parent!.kids.find_index(q -> q.id == k.id)!
+                return if i + 1 < k.parent!.kids.length() then k.parent!.kids[i + 1].id else 0
+            0x100E -> return if k.kids.is_empty() then 0 else k.kids[0].id
+            0x100F ->
+                let q = k.kids.find_where(q -> q.number & 0xffff == x & 0xffff)
+                return if q == none then 0 else q!.id
+            0x1010 -> return k.class.brush
+            0x1011 ->
+                let stops = _all_kids(k).filter(q -> q.shown() and q.enabled and q.style & 0x10000 != 0)
+                if stops.is_empty()
+                    return 0
+                let i = stops.find_index(q -> q.id == x) or -1
+                return stops[(i + (if y != 0 then stops.length() - 1 + (if i < 0 then 1 else 0) else 1)) % stops.length()].id
+            0x1013 -> return 1
+            0x3000 -> return k.names.get(me._name(x)) or 0
+            0x3001 -> return if k.control in ["edit", "area"] then 2 else if k.control in ["list", "combo"] then 3 else if k.control == "button" then 1 else 0
+            else -> pass
+        if what >= 0x2000 and what < 0x2100
+            return match what - 0x2000
+                10 -> k.class.brush
+                24 -> k.class.proc
+                26 -> k.class.style
+                12, 14, 34 -> 32512
+                32 -> k.class.id
+                else -> 0
+        return k.extra.get(what) or 0
+    func _set(k: Win, what0: int, v: int, x: int, y: int, z: int) -> int
+        let what = if what0 > 0x7fffffff then what0 - 0x100000000 else what0
+        match what
+            -4 -> k.proc = v
+            -12 -> k.number = v
+            -16 ->
+                k.style = v & 0xffffffff
+                if k.frame != none and k.frame!.window != none
+                    k.frame!.window!.resizable = v & 0x40000 != 0 or k.frame!.window!.maximized
+                me.touched(k.id)
+            -20 -> k.ex = v & 0xffffffff
+            0x1000 ->
+                let old = if k.parent == none then 0 else k.parent!.id
+                let new = my.windows.get(v)
+                if k.parent != none
+                    k.parent!.kids.remove_if(q -> q.id == k.id)
+                k.parent = new
+                if new != none
+                    new!.kids.add(k)
+                return old
+            0x200A ->
+                k.class.brush = v
+                me.make_surface(k)
+            0x3000 -> k.names[me._name(x)] = v
+            0x3001 ->
+                k.ink = if v == 0 then -1 else v
+                k.paper = if x != 0xffffffff and x & 0xffffff != 0xffffff and y == 2 then x & 0xffffff else -1
+                # a brush that is not the usual one colors the ground
+                let b = my.drawing!.tools.get(z)
+                if b != none and b!.kind == "brush" and b!.style == 0 and not b!.fixed and (k.parent == none or z != k.parent!.class.brush)
+                    k.paper = b!.color
+                me.touched(k.id)
+            else -> k.extra[what] = v
+        return 1
+    func _menu(t: process.Thread, op: int, x: int, y: int, z: int, v: int, w: int) -> int
+        let items = my.menus.get(x)
+        func find(id: int, by_place: int) -> Item?
+            if by_place != 0
+                return if items == none or id >= items!.length() then none else items![id]
+            for list in me._tree(x)
+                for i in list
+                    if i.id == id and i.menu == 0 and not i.line
+                        return i
+            return none
+        match op
+            0 ->
+                my.next += 2
+                my.menus[my.next] = []
+                return my.next
+            1 -> # x menu, y flags, z id, v text, w place
+                if items == none
+                    return 0
+                let i = Item(z & 0xffffffff, if v == 0 then "" else my.process.wide_at(v))
+                i.line = y & 0x800 != 0
+                i.menu = if y & 0x10 != 0 then z else 0
+                i.checked = y & 8 != 0
+                i.enabled = y & 3 == 0
+                var at = items!.length()
+                if w & 0x100000000 != 0
+                    at = items!.find_index(k -> k.id == w & 0xffffffff) or at
+                else if w & 0xffffffff < at
+                    at = w & 0xffffffff
+                items!.insert(at, i)
+                return 1
+            2 ->
+                let k = my.windows.get(x)
+                if k == none
+                    return 0
+                if z != 0 and k!.menu != y
+                    let was = me.top(k!)
+                    k!.menu = y
+                    if k!.frame != none and k!.frame!.window != none and was != me.top(k!)
+                        shell.resize(k!.frame!.window!, k!.w, k!.h + me.top(k!))
+                    me.touched(x)
+                return k!.menu
+            3 ->
+                let i = find(y, z)
+                if i == none
+                    return -1
+                let old = if i!.checked then 8 else 0
+                i!.checked = v != 0
+                return old
+            4 ->
+                let i = find(y, z)
+                if i == none
+                    return -1
+                i!.enabled = v != 0
+                return 0
+            5 -> my.menus.remove(x)
+            6 ->
+                let done = [0]
+                let shown = me.menu_items(x, id -> _put_first(done, id))
+                shell.menu(y, z, shown)
+                let m = shell.state.menu
+                t.wait(() -> if done[0] != 0 then done[0] else if shell.state.menu == none then 0 else none)
+                return -999
+            7 -> return if items == none then -1 else items!.length()
+            8 -> return if items == none or y >= items!.length() then 0 else items![y].menu
+            9 -> return if items == none or y >= items!.length() then 0xffffffff else items![y].id
+            10 ->
+                let i = find(y, z)
+                if i != none
+                    i!.label = my.process.wide_at(v)
+                    i!.id = w & 0xffffffff
+            11 ->
+                let i = find(y, z)
+                return if i == none then 0xffffffff else (if i!.checked then 8 else 0) | (if i!.enabled then 0 else 3)
+            else ->
+                let i = find(y, z)
+                if i != none
+                    for list in me._tree(x)
+                        list.remove_if(k -> k.id == i!.id and k.label == i!.label)
+        return 1
+    func _tree(id: int) -> [[Item]]
+        let out: [[Item]] = []
+        let m = my.menus.get(id)
+        if m != none
+            out.add(m!)
+            for i in m!
+                if i.menu != 0
+                    out.add_all(me._tree(i.menu))
+        return out
+    func call(t: process.Thread, number: int, at: int) -> bool
+        if number >= 150
+            t.core.set_result(my.drawing!.call(number, at))
+            return true
+        let p = my.process
+        func a(i: int) -> int = p.get(at + i * 8)
+        func done(v: int) -> bool
+            t.core.set_result(v)
+            return true
+        let w = my.windows.get(a(0))
+        match number
+            100 ->
+                let name = me._name(a(0))
+                my.next += 2
+                let c = Class(0xC100 + my.classes.length(), name, a(1), a(2) & 0xffffffff, a(3), me._name(a(6)), a(5))
+                my.classes[name.lower()] = c
+                my.atoms[c.id] = c
+                return done(c.id)
+            101 ->
+                let c = me._class(a(1))
+                if c == none
+                    say "program {p.name}: there is no window class '{me._name(a(1))}'"
+                    return done(0)
+                return done(me._create(t, a(0) & 0xffffffff, c!, if a(2) == 0 then "" else me._name(a(2)), a(3) & 0xffffffff, a(4), a(5), a(6), a(7), my.windows.get(a(8)), a(9)))
+            102 ->
+                if w != none
+                    me._destroy(w!)
+                return done(1)
+            103 -> return done(me._get(t, w, a(1), a(2), a(3)))
+            104 -> return done(if w == none then 0 else me._set(w!, a(1), a(2), a(3), a(4), a(5)))
+            105 -> return done(if w == none then -1400 else me._move(w!, a(1), a(2), a(3), a(4), a(5) & 0xffffffff))
+            106 -> return done(if w == none then 0 else me._show(w!, a(1) & 0xffffffff))
+            107 ->
+                if w == none
+                    return done(-1400)
+                me._set_text(w!, p.wide_at(a(1)))
+                return done(1)
+            108 -> return done(if w == none then 0 else p.put_wide(a(1), w!.text, a(2) & 0xffffffff))
+            109 ->
+                let (into, window, low, high, how) = (a(0), a(1), a(2) & 0xffffffff, a(3) & 0xffffffff, a(4))
+                if how & 2 != 0
+                    t.wait(() -> me._wait_message(t, into, window, low, high, how & 1 != 0, true))
+                    return true
+                return done(if me._next(t, into, window, low, high, how & 1 != 0) then 1 else 0)
+            110 ->
+                if a(4) == -1 # a letter: before everything else
+                    my.queue.insert(0, Message(a(0), a(1), a(2) & 0xffffffff, a(3), t.id))
+                    return done(1)
+                let to = if w != none then w!.thread.id else if a(4) != 0 then a(4) else t.id
+                if a(0) != 0 and w == none
+                    return done(-1400)
+                my.queue.add(Message(a(0), a(1) & 0xffffffff, a(2), a(3), to))
+                return done(1)
+            111 ->
+                my.quits[t.id] = a(0) & 0xffffffff
+                return done(1)
+            112 ->
+                if w == none
+                    return done(0)
+                match a(1)
+                    0 ->
+                        w!.dirty = w!.surface != none
+                        me.touched(w!.id)
+                    1 -> return done(if w!.dirty and w!.surface != none and w!.shown() then 1 else 0)
+                    else -> w!.dirty = false
+                return done(1)
+            113 ->
+                if w == none
+                    return done(0)
+                let s = my.drawing!.surface_for(w!.id)
+                p.put(a(1), 1)
+                w!.dirty = false
+                return done(s.id)
+            114 ->
+                my.drawing!.surfaces.remove(a(1))
+                me.touched(a(0))
+                return done(1)
+            115 -> return done(if w == none then 0 else me._message(w!, a(1) & 0xffffffff, a(2), a(3)))
+            116 ->
+                my.clocks.remove_if(c -> c.window == a(0) and c.id == a(1))
+                var id = a(1)
+                if a(2) & 0xffffffff != 0
+                    if a(0) == 0
+                        my.next += 2
+                        id = my.next
+                    let c = Clock(a(0), id, a(2) & 0xffffffff, a(3), t.id)
+                    c.due = hardware.ticks() + c.every
+                    my.clocks.add(c)
+                return done(max(1, id))
+            117 ->
+                if a(1) == 0
+                    my.focus = a(0)
+                else if w != none and w!.root().frame!.window != none
+                    shell.focus(w!.root().frame!.window!)
+                    my.active = w!.root().id
+                return done(1)
+            118 ->
+                let old = my.capture
+                my.capture = a(0)
+                return done(old)
+            119 ->
+                if w == none
+                    return done(-1400)
+                let (x, y) = me.screen_place(w!)
+                let k = w!
+                let extra = if k.parent == none then shell.title_height + me.top(k) else 0
+                my.drawing!.put_rect(a(1), if a(2) == 0 then [0, 0, k.w, k.h] else if a(2) == 1 then [x, y - extra, x + k.w, y + k.h] else [x, y, x + k.w, y + k.h])
+                return done(1)
+            120 -> return me._box(t, p.wide_at(a(1)), if a(2) == 0 then "Error" else p.wide_at(a(2)), a(3) & 0xffffffff)
+            121 -> return done(if _held(a(0) & 0xff) and my.windows.values().any(k -> k.frame != none and k.frame!.was_active) then 1 else 0)
+            122 ->
+                match a(0)
+                    0 -> my.cursor = _pointers.get(a(1)) or "arrow"
+                    1 -> return done((input.state.x & 0xffffffff) | input.state.y << 32)
+                    2 -> input.state.place(a(1), a(2))
+                    3 ->
+                        my.hidden_cursor += if a(1) & 0xffffffff != 0 then 1 else -1
+                        return done(my.hidden_cursor)
+                    else -> pass
+                return done(1)
+            123 ->
+                if a(0) == 0
+                    let u = process.wide(ui.clipboard.value.replace("\r", "").replace("\n", "\r\n")).length()
+                    if a(1) != 0
+                        p.put_wide(a(1), ui.clipboard.value.replace("\r", "").replace("\n", "\r\n"), a(2))
+                    return done(u)
+                if a(0) == 1
+                    ui.clipboard.value = p.wide_at(a(1)).replace("\r", "")
+                return done(1)
+            124 ->
+                let r = me._menu(t, a(0), a(1), a(2), a(3), a(4), a(5))
+                return if r == -999 then true else done(r)
+            126 -> return me._file(t, a(0), a(1), a(2) & 0xffffffff, if a(3) == 0 then "" else p.wide_at(a(3)))
+            127 -> return me._pick_color(t, a(0))
+            128 -> return done(shell.state.width | shell.state.height << 16)
+            131 ->
+                if w != none
+                    w!.enabled = a(1) & 0xffffffff != 0
+                    me.touched(a(0))
+                return done(1)
+            132 ->
+                for k in my.windows.values()
+                    if k.parent == none and k.visible
+                        let (x, y) = me.screen_place(k)
+                        if a(1) >= x and a(2) >= y and a(1) < x + k.w and a(2) < y + k.h
+                            return done((me.at(k, a(1) - x, a(2) - y, false) or k).id)
+                return done(0)
+            else -> return done(0)
+    func _box(t: process.Thread, message: text, title: text, kind: int) -> bool
+        let labels = match kind & 15
+            1 -> [("OK", 1), ("Cancel", 2)]
+            2 -> [("Abort", 3), ("Retry", 4), ("Ignore", 5)]
+            3 -> [("Yes", 6), ("No", 7), ("Cancel", 2)]
+            4 -> [("Yes", 6), ("No", 7)]
+            5 -> [("Retry", 4), ("Cancel", 2)]
+            else -> [("OK", 1)]
+        let answer = [0]
+        let usual = if labels.length() == 1 then 1 else if labels[-1].1 == 2 then 2 else labels[-1].1
+        shell.ask(title, message, labels.map(l -> l.0), b -> _answer(answer, labels, b, usual), {0x10: "alert", 0x20: "circle-question-mark", 0x30: "alert"}.get(kind & 0xF0) or "info")
+        t.wait(() -> if answer[0] == 0 then none else answer[0])
+        return true
+    ## Asks for a file: 0 open, 1 save, 2 a folder
+    func _file(t: process.Thread, kind: int, into: int, room: int, title: text) -> bool
+        let answer = [0]
+        let p = my.process
+        let given = storage.name_of(p.wide_at(into).replace("\\", "/"))
+        let heading = if title != "" then title else ["Open a file", "Save the file", "Choose a folder"][kind]
+        let examples = if kind == 2 then storage.list("/").filter(i -> i.folder) else storage.list(p.folder).filter(i -> not i.folder)
+        let hint = if examples.is_empty() then "" else "\nThere are: " + examples.take(6).map(i -> i.name).join(", ")
+        shell.prompt(heading, (if kind == 2 then "The path of the folder" else "The name of the file, in {p.folder}") + hint, if kind == 2 then p.folder else given, if kind == 1 then "Save" else "Open", v -> _file_answer(p, answer, kind, into, room, v))
+        let q = shell.state.windows[-1]
+        t.wait(() -> if answer[0] != 0 then answer[0] else if shell.state.windows.any(k -> k.id == q.id) then none else 2)
+        return true
+    func _pick_color(t: process.Thread, now: int) -> bool
+        let answer = [-2]
+        let names = [("Black", 0), ("White", 0xffffff), ("Red", 0x3030e0), ("Orange", 0x2090f0), ("Yellow", 0x30d0f0), ("Green", 0x50a030), ("Turquoise", 0xb3b82b), ("Blue", 0xe07020), ("Violet", 0xd05090), ("Pink", 0xb070f0), ("Brown", 0x305080), ("Gray", 0x808080)]
+        shell.menu(input.state.x, input.state.y, [shell.MenuItem(n, () -> _put_first(answer, c), if c == now then "check" else "") for n, c in names])
+        t.wait(() -> if answer[0] != -2 then answer[0] else if shell.state.menu == none then -1 else none)
+        return true
+func _file_answer(p: process.Process, answer: [int], kind: int, into: int, room: int, v: text)
+    let f = process.from_windows(v, p.folder)
+    if kind == 0 and not storage.exists(f)
+        shell.toast("Not found", "There is no file {f}", "alert")
+        answer[0] = 2
+        return
+    if not p.ended
+        p.put_wide(into, process.to_windows(f), room)
+    answer[0] = 1
+func _answer(answer: [int], labels: [(text, int)], b: text, usual: int)
+    let l = labels.find_where(l -> l.0 == b)
+    answer[0] = if l == none then usual else l!.1
+func _put_first(list: [int], v: int)
+    list[0] = v
+let _pointers = {32513: "text", 32649: "hand", 32644: "we", 32645: "ns", 32642: "nwse", 32643: "nesw"}
+func _group(w: Win) -> [Win]
+    # radio buttons from the last WS_GROUP to the next one
+    let all = w.parent!.kids
+    let i = all.find_index(k -> k.id == w.id)!
+    var a = i
+    while a > 0 and all[a].style & 0x20000 == 0
+        a -= 1
+    var b = i + 1
+    while b < all.length() and all[b].style & 0x20000 == 0
+        b += 1
+    return all.slice(a, b).filter(k -> k.control == "radio")
+func _all_kids(w: Win) -> [Win]
+    let out: [Win] = []
+    for k in w.kids
+        out.add(k)
+        out.add_all(_all_kids(k))
+    return out
+let _by_number: {int: text} = {}
+## Is the key with this number of Windows held down?
+func _held(v: int) -> bool
+    match v
+        1 -> return input.state.buttons & 1 != 0
+        2 -> return input.state.buttons & 2 != 0
+        4 -> return input.state.buttons & 4 != 0
+        160, 161 -> return input.state.has("shift")
+        162, 163 -> return input.state.has("ctrl")
+        164, 165 -> return input.state.has("alt")
+        else -> pass
+    for n in input.state.held
+        if process.key_number(n) == v
+            return true
+    return false
+func start()
+    process.make_gui.add(p -> make(p))
+func make(p: process.Process) -> process.Extra = Gui(p)

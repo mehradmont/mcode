@@ -1,0 +1,90 @@
+## Old IDE disks; some virtual computers still use them
+use hardware
+use binary
+use "pci"
+use "drive"
+
+type Disk
+    port: int
+    slave: int
+    label: text = ""
+    count: int = 0
+    func name() -> text = my.label
+    func sectors() -> int = my.count
+    func _wait(data: bool) -> bool
+        let end = hardware.ticks() + 3000
+        repeat 4
+            hardware.port_read(my.port + 7)
+        while hardware.ticks() < end
+            let s = hardware.port_read(my.port + 7)
+            if s & 128 == 0
+                if s & 0x21 != 0
+                    return false
+                if not data or s & 8 != 0
+                    return true
+        return false
+    func start() -> bool
+        if hardware.port_read(my.port + 7) == 0xFF
+            return false
+        hardware.port_write(my.port + 6, 0xA0 | my.slave << 4)
+        hardware.pause(500)
+        for r in 2..5
+            hardware.port_write(my.port + r, 0)
+        hardware.port_write(my.port + 7, 0xEC)
+        if hardware.port_read(my.port + 7) == 0 or not me._wait(true)
+            return false
+        let b = zero_bytes(512)
+        for i in 0..<256
+            b.set_number(i * 2, hardware.port_read(my.port, 2), 2)
+        my.count = if b.u16(166) & 0x400 != 0 then b.u64(200) else b.u32(120)
+        var t = ""
+        for i in 27..46
+            t += char(max(b[i * 2 + 1], 32)) + char(max(b[i * 2], 32))
+        my.label = t.trim()
+        return my.count > 0
+    func _ask(command: int, at: int, count: int)
+        me._wait(false) # the last command may still be working
+        hardware.port_write(my.port + 6, 0x40 | my.slave << 4)
+        hardware.port_write(my.port + 2, count >> 8)
+        hardware.port_write(my.port + 3, at >> 24 & 255)
+        hardware.port_write(my.port + 4, at >> 32 & 255)
+        hardware.port_write(my.port + 5, at >> 40 & 255)
+        hardware.port_write(my.port + 2, count & 255)
+        hardware.port_write(my.port + 3, at & 255)
+        hardware.port_write(my.port + 4, at >> 8 & 255)
+        hardware.port_write(my.port + 5, at >> 16 & 255)
+        hardware.port_write(my.port + 7, command)
+    func read(at: int, count: int) -> bytes
+        let out = zero_bytes(count * 512)
+        for s in 0..<count
+            if s % 256 == 0
+                me._ask(0x24, at + s, min(count - s, 256))
+            if not me._wait(true)
+                fail error("the disk {my.label} cannot read sector {at + s}", kind: "disk")
+            for i in 0..<128
+                out.set_number(s * 512 + i * 4, hardware.port_read(my.port, 4), 4)
+        return out
+    func write(at: int, data: bytes)
+        let count = data.length() // 512
+        for s in 0..<count
+            if s % 256 == 0
+                me._ask(0x34, at + s, min(count - s, 256))
+            if not me._wait(true)
+                fail error("the disk {my.label} cannot write sector {at + s}", kind: "disk")
+            for i in 0..<128
+                hardware.port_write(my.port, data.u32(s * 512 + i * 4), 4)
+        me._wait(false)
+    func flush()
+        hardware.port_write(my.port + 7, 0xEA)
+        me._wait(false)
+
+func find() -> [drive.Drive]
+    let out: [drive.Drive] = []
+    if pci.find(1, 1).is_empty()
+        return out
+    for port in [0x1F0, 0x170]
+        for slave in 0..1
+            let d = Disk(port, slave)
+            if d.start()
+                out.add(d)
+    return out

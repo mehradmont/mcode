@@ -1,0 +1,142 @@
+## Colors, fonts and icons of the system
+use canvas
+
+type Colors
+    dark = true
+    accent = 0xff2bb8b3 # turquoise
+    on_accent = 0xff06201f
+    second = 0xfff0a830 # saffron
+    window = 0xff121a28
+    title = 0xff182234
+    title_idle = 0xff141d2c
+    panel = 0xff0e1522
+    raised = 0xff1f2b40
+    hover = 0xff2a3850
+    press = 0xff34445f
+    field = 0xff0b111c
+    line = 0xff2a3750
+    text = 0xffe6ecf6
+    soft = 0xff93a3bd
+    faint = 0xff5d6d88
+    select = 0xff1d4a55
+    link = 0xff6cb6ff
+    danger = 0xffff6b6b
+    good = 0xff58c98b
+    glass = 0xb8101826 # over the blurred wallpaper
+    shadow = 0x90000000
+
+let now = Colors()
+let accents = [("Turquoise", 0xff2bb8b3), ("Saffron", 0xfff0a830), ("Sky", 0xff4c9bf5), ("Violet", 0xffa07bf0), ("Rose", 0xfff0709b), ("Leaf", 0xff5dbb63)]
+
+func use_colors(dark: bool, accent: int)
+    now.dark = dark
+    now.accent = accent
+    let r = accent >> 16 & 255
+    let g = accent >> 8 & 255
+    let b = accent & 255
+    now.on_accent = if r * 3 + g * 6 + b > 1300 then 0xff0b1a1c else 0xffffffff
+    if dark
+        now.window = 0xff121a28
+        now.title = 0xff182234
+        now.title_idle = 0xff141d2c
+        now.panel = 0xff0e1522
+        now.raised = 0xff1f2b40
+        now.hover = 0xff2a3850
+        now.press = 0xff34445f
+        now.field = 0xff0b111c
+        now.line = 0xff2a3750
+        now.text = 0xffe6ecf6
+        now.soft = 0xff93a3bd
+        now.faint = 0xff5d6d88
+        now.select = canvas.mix(0xff121a28, accent, 0.32)
+        now.glass = 0xb8101826
+        now.shadow = 0x90000000
+        now.link = 0xff6cb6ff
+        now.danger = 0xffff6b6b
+        now.good = 0xff58c98b
+    else
+        now.window = 0xfffbfcfd
+        now.title = 0xffeaeff4
+        now.title_idle = 0xfff3f6f9
+        now.panel = 0xfff1f4f8
+        now.raised = 0xffe7ecf2
+        now.hover = 0xffdbe3ec
+        now.press = 0xffcbd6e2
+        now.field = 0xffffffff
+        now.line = 0xffd3dce6
+        now.text = 0xff1a2536
+        now.soft = 0xff5b6b82
+        now.faint = 0xff98a6b8
+        now.select = canvas.mix(0xffffffff, accent, 0.28)
+        now.glass = 0xc8f4f7fa
+        now.shadow = 0x48203040
+        now.link = 0xff1a5fc4
+        now.danger = 0xffc93636
+        now.good = 0xff23854f
+
+## The font files of the system; programs can read them too.
+let fonts = {"inter": embed("../assets/inter.ttf"), "inter-bold": embed("../assets/inter-bold.ttf"), "mono": embed("../assets/mono.ttf"), "vazir": embed("../assets/vazir.ttf"), "vazir-bold": embed("../assets/vazir-bold.ttf")}
+let _persian = canvas.load_font(fonts["vazir"])
+let font = canvas.load_font(fonts["inter"], _persian)
+let bold = canvas.load_font(fonts["inter-bold"], canvas.load_font(fonts["vazir-bold"]))
+let mono = canvas.load_font(fonts["mono"], _persian)
+
+# ------------------------------------------------ icons: lines on a field of 480 x 480
+let _shapes: {text: [float]} = {}
+let _ready: {text: canvas.Canvas} = {}
+func _load()
+    for l in text(embed("../assets/icons.txt")).lines()
+        let parts = l.split("|")
+        let out: [float] = []
+        for p in parts.drop(1)
+            if not out.is_empty()
+                out.add(canvas.pen_up)
+                out.add(canvas.pen_up)
+            for n in p.split(" ")
+                out.add(float(n))
+        _shapes[parts[0]] = out
+_load()
+func icon(c: canvas.Canvas, name: text, x: int, y: int, size: int, color: int, thickness: float = 0.0)
+    let key = "{name} {size} {color} {thickness}"
+    if key not in _ready
+        if _ready.length() > 400
+            _ready.clear()
+        let p = canvas.new(size + 2, size + 2)
+        let s = _shapes.get(name) or _shapes["circle"]
+        p.stroke(s.map(v -> v * size / 480 + 1), if thickness == 0 then max(1.25, size / 13.5) else thickness, color)
+        _ready[key] = p
+    c.draw(_ready[key], x - 1, y - 1)
+
+## The picture of an app: a colored tile with a white icon.
+type Tile(icon: text, from: int, to: int)
+let tiles: {text: Tile} = {
+    "files": Tile("folder", 0xff43c6e8, 0xff1d7fc4), "terminal": Tile("terminal", 0xff3c4a66, 0xff1a2338), "editor": Tile("file-text", 0xffffc35a, 0xffe08a1e), "calculator": Tile("calculator", 0xff8d9db8, 0xff56657f),
+    "paint": Tile("brush", 0xfff58bb0, 0xffc9437b), "monitor": Tile("activity", 0xff5fd3a0, 0xff1f8f66), "settings": Tile("settings", 0xff9aa8bf, 0xff5d6b84), "browser": Tile("globe", 0xff6aa8ff, 0xff3563d6),
+    "snake": Tile("worm", 0xffa4dc62, 0xff4c9a2a), "mines": Tile("bomb", 0xffff9b73, 0xffd9512c), "viewer": Tile("image", 0xffb79bff, 0xff7a55d6), "about": Tile("star", 0xff35c4bf, 0xff0f7f7c), "windows": Tile("grid-2x2", 0xff63b3ff, 0xff1b6fd0),
+    "clock": Tile("clock", 0xfff4f7fb, 0xffcfd9e6), "trash": Tile("trash", 0xff8d9db8, 0xff5a6880), "help": Tile("book-open", 0xffffb36b, 0xffd9772a), "tetris": Tile("grid-3x3", 0xffc58bff, 0xff7a3fd1)}
+let _tile_cache: {text: canvas.Canvas} = {}
+func tile(c: canvas.Canvas, name: text, x: int, y: int, size: int, opacity: int = 255)
+    let key = "{name} {size}"
+    if key not in _tile_cache
+        let t = tiles.get(name) or Tile("app-window", 0xff63b3ff, 0xff1b6fd0)
+        let p = canvas.new(size, size)
+        let r = size * 0.26
+        p.gradient(0, 0, size, size, r, t.from, t.to)
+        p.outline(0, 0, size, size, r, 0x30ffffff, max(1.0, size / 48))
+        let k = round(size * 0.56)
+        icon(p, t.icon, (size - k) // 2, (size - k) // 2, k, if name == "clock" then 0xff33425c else 0xffffffff, size * 0.05)
+        _tile_cache[key] = p
+    c.draw(_tile_cache[key], x, y, opacity)
+
+## The eight-pointed star of Mcode.
+func star(c: canvas.Canvas, x: float, y: float, r: float, color: int, thickness: float = 0.0)
+    let p: [float] = []
+    for i in 0..16
+        let k = if i % 2 == 0 then r else r * 0.765
+        p.add(x + _cos[i % 16] * k)
+        p.add(y + _cos[(i + 12) % 16] * k)
+    if thickness == 0
+        c.polygon(p.slice(0, 32), color)
+    else
+        c.stroke(p, thickness, color)
+let _cos = [1.0, 0.92388, 0.70711, 0.38268, 0.0, -0.38268, -0.70711, -0.92388, -1.0, -0.92388, -0.70711, -0.38268, 0.0, 0.38268, 0.70711, 0.92388]

@@ -777,6 +777,33 @@ func (p *parser) names() (names []string, pos []Pos) {
 	return
 }
 
+// nested reads loop variables that may be split further: for (i, (a, b)) in pairs.
+// The inner parts become 'let' lines at the start of the loop.
+func (p *parser) nested() (names []string, pos []Pos, parts []Stmt) {
+	paren := p.accept("(")
+	for {
+		if t := p.cur(); p.isOp("(") {
+			hidden := fmt.Sprintf("$part%d_%d", t.Pos.Line, t.Pos.Col)
+			names = append(names, hidden)
+			pos = append(pos, t.Pos)
+			in, ip, more := p.nested()
+			parts = append(parts, &SLet{base: base{t.Pos}, Names: in, NPos: ip, X: &EName{base{t.Pos}, hidden}})
+			parts = append(parts, more...)
+		} else {
+			n := p.ident("a variable name")
+			names = append(names, n.Text)
+			pos = append(pos, n.Pos)
+		}
+		if !p.accept(",") {
+			break
+		}
+	}
+	if paren {
+		p.expect(")", "after the names")
+	}
+	return
+}
+
 func (p *parser) simple() Stmt {
 	t := p.cur()
 	b := base{t.Pos}
@@ -824,14 +851,15 @@ func (p *parser) simple() Stmt {
 		case "for":
 			p.next()
 			s := &SFor{base: b}
-			s.Vars, s.VPos = p.names()
+			var parts []Stmt
+			s.Vars, s.VPos, parts = p.nested()
 			p.expect("in", "after the loop variable")
 			s.Iter = p.cond()
 			if t := p.cur(); t.Kind == TIdent && t.Text == "by" {
 				p.next()
 				s.Step = p.cond()
 			}
-			s.Body = p.block("for")
+			s.Body = append(parts, p.block("for")...)
 			return s
 		case "match":
 			x := p.matchExpr(true)

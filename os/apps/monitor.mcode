@@ -1,0 +1,115 @@
+## What the computer is doing: processor, memory, running programs
+use hardware
+use canvas
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../system/storage"
+
+## A running Windows program, as the kernel sees it.
+type Running(id: int, name: text, memory: int, time: int, stop: func())
+let programs: [() -> [Running]] = []
+
+type Samples
+    load: [float] = []
+    memory: [float] = []
+    next = 0
+    _idle = 0
+    _time = 0
+let samples = Samples()
+## Called by the kernel all the time; keeps the last minutes.
+func sample()
+    let now = hardware.ticks()
+    if now < samples.next
+        return
+    samples.next = now + 500
+    let idle = hardware.idle_time()
+    let t = hardware.micros()
+    if samples._time > 0
+        samples.load.add(clamp(1.0 - (idle - samples._idle) / max(1, t - samples._time), 0.0, 1.0))
+        samples.memory.add(hardware.memory_used() / hardware.memory_total())
+    samples._idle = idle
+    samples._time = t
+    if samples.load.length() > 120
+        samples.load.remove_at(0)
+        samples.memory.remove_at(0)
+
+type Monitor
+    chosen = -1
+    _seen = 0
+    func title() -> text = "System Monitor"
+    func tile() -> text = "monitor"
+    func tick() -> bool
+        if hardware.ticks() - my._seen > 500
+            my._seen = hardware.ticks()
+            return true
+        return false
+    func closing() -> bool = true
+    func _graph(u: ui.Ui, x: int, y: int, w: int, h: int, values: [float], color: int, name: text, value: text)
+        let t = theme.now
+        u.c.round(x, y, w, h, 10.0, t.panel)
+        u.c.outline(x, y, w, h, 10.0, t.line)
+        for i in 1..3
+            u.c.fill(x + 1, y + h * i // 4, w - 2, 1, canvas.alpha(t.line, 120))
+        if values.length() > 1
+            let step = (w - 4) / 119
+            let p: [float] = []
+            let from = 120 - values.length()
+            for i in 0..<values.length()
+                p.add(x + 2 + (from + i) * step)
+                p.add(y + h - 3 - values[i] * (h - 8))
+            let area = p.copy()
+            area.add_all([x + w - 2.0, y + h - 2.0, p[0], y + h - 2.0])
+            u.c.polygon(area, canvas.alpha(color, 50))
+            u.c.stroke(p, 1.8, color)
+        u.text(name, x + 14, y + 10, 13.0, t.soft)
+        u.text(value, x + 14, y + 10, 15.0, t.text, theme.bold, "right", w - 28)
+    func draw(u: ui.Ui)
+        let t = theme.now
+        let w = (u.width - 48) // 2
+        let load = samples.load.last() or 0.0
+        me._graph(u, 16, 16, w, 130, samples.load, t.accent, "Processor", "{round(load * 100)}%")
+        me._graph(u, 32 + w, 16, w, 130, samples.memory, t.second, "Memory", storage.size_text(hardware.memory_used()))
+        u.text("{hardware.processor_name()}, {hardware.clock_speed() / 1000000000:.1} GHz", 18, 156, 12.5, t.soft, none, "left", w)
+        u.text("Kernel objects: {storage.size_text(hardware.objects_total() - hardware.objects_free())} of {storage.size_text(hardware.objects_total())}", 34 + w, 156, 12.5, t.soft)
+        u.text("Windows and programs", 18, 190, 14.0, t.text, theme.bold)
+        var y = 218
+        u.text("Name", 58, y, 12.5, t.faint)
+        u.text("Kind", u.width - 330, y, 12.5, t.faint)
+        u.text("Memory", u.width - 170, y, 12.5, t.faint)
+        y += 22
+        let h = u.height - y - 58
+        let running = if programs.is_empty() then [] else programs[0]()
+        let list = shell.state.windows.filter(k -> not k.dialog).sort_by(k -> k.id)
+        let old = u.c.clip(8, y, u.width - 16, h)
+        let shift = u.scroll("list", 8, y, u.width - 16, h, (list.length() + running.length()) * 34 + 8)
+        var ry = y - shift
+        for k in list
+            if u.row("w{k.id}", 14, ry, u.width - 36, 32, my.chosen == k.id)
+                my.chosen = k.id
+            theme.tile(u.c, k.app.tile(), 22, ry + 5, 22)
+            u.text(k.app.title(), 58, ry + 7, 13.5, t.text, none, "left", u.width - 400)
+            u.text("Window", u.width - 330, ry + 7, 13.0, t.soft)
+            u.text(storage.size_text(k.canvas.pixels.length()), u.width - 170, ry + 7, 13.0, t.soft)
+            ry += 34
+        for r in running
+            if u.row("p{r.id}", 14, ry, u.width - 36, 32, my.chosen == -r.id - 10)
+                my.chosen = -r.id - 10
+            theme.tile(u.c, "windows", 22, ry + 5, 22)
+            u.text(r.name, 58, ry + 7, 13.5, t.text, none, "left", u.width - 400)
+            u.text("Windows program", u.width - 330, ry + 7, 13.0, t.soft)
+            u.text(storage.size_text(r.memory), u.width - 170, ry + 7, 13.0, t.soft)
+            ry += 34
+        u.c.unclip(old)
+        let one = list.find_where(k -> k.id == my.chosen)
+        let two = running.find_where(r -> -r.id - 10 == my.chosen)
+        u.text("{hardware.ticks() // 1000} s since the start, {shell.state.frames} pictures drawn", 18, u.height - 38, 12.5, t.faint)
+        if u.button(if two != none then "End program" else "Close window", u.width - 152, u.height - 46, 136, 34, "normal", "", one != none or two != none)
+            if one != none
+                shell.close(one!)
+            if two != none
+                two!.stop()
+func open()
+    let w = shell.open(Monitor(), 680, 500)
+    w.least_width = 520
+    w.least_height = 340

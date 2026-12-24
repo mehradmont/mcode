@@ -1,0 +1,268 @@
+## Safe connections (TLS 1.3). Works on bytes only: feed what arrives, send what is in 'outgoing'
+use binary
+use crypto
+use "cipher"
+use "trust"
+
+type Direction
+    key: bytes
+    nonce: bytes
+    count = 0
+    func next() -> bytes
+        let n = my.nonce.slice(0)
+        let c = zero_bytes(8)
+        c.set_big(0, my.count, 8)
+        for i in 0..7
+            n[4 + i] = n[4 + i] ^ c[i]
+        my.count += 1
+        return n
+
+type Safe
+    host: text
+    today: int # yyyymmddhhmm, for the dates of certificates
+    outgoing: bytes = zero_bytes(0)
+    incoming: bytes = zero_bytes(0) # what the other side has said
+    ready = false
+    closed = false
+    problem = ""
+    warning = "" # why the certificate cannot be trusted
+    cipher_name = ""
+    _state = "hello"
+    _raw: bytes = zero_bytes(0)
+    _messages: bytes = zero_bytes(0)
+    _said: bytes = zero_bytes(0) # the whole handshake so far
+    _secret: bytes = zero_bytes(0)
+    _kind = ""
+    _in: Direction? = none
+    _out: Direction? = none
+    _handshake: bytes = zero_bytes(0)
+    _client: bytes = zero_bytes(0)
+    _server: bytes = zero_bytes(0)
+    _chain: [bytes] = []
+    _next_in: Direction? = none
+
+    func start()
+        my._secret = crypto.random_bytes(32)
+        let b = zero_bytes(0)
+        func add(n: int, size: int)
+            let k = zero_bytes(size)
+            k.set_big(0, n, size)
+            b.extend_with(k)
+        func with_size(size: int, f: func())
+            let at = b.length()
+            add(0, size)
+            f()
+            b.set_big(at, b.length() - at - size, size)
+        func extension(id: int, f: func())
+            add(id, 2)
+            with_size(2, f)
+        add(1, 1)
+        with_size(3, () -> _nothing())
+        add(0x0303, 2)
+        b.extend_with(crypto.random_bytes(32))
+        with_size(1, () -> b.extend_with(crypto.random_bytes(32)))
+        with_size(2, () -> add(0x13031301, 4))
+        add(0x0100, 2)
+        with_size(2, () -> me._extensions(b, add, with_size, extension))
+        b.set_big(1, b.length() - 4, 3)
+        my._said.extend_with(b)
+        me._record(22, b, 0x0301)
+    func _extensions(b: bytes, add: func(int, int), with_size: func(int, func()), extension: func(int, func()))
+        let h = bytes(my.host)
+        if not my.host.replace(".", "").is_digit()
+            add(0, 2)
+            add(h.length() + 5, 2)
+            add(h.length() + 3, 2)
+            add(0, 1)
+            add(h.length(), 2)
+            b.extend_with(h)
+        extension(10, () -> add(0x0002001d, 4))
+        extension(13, () -> _list(add, [0x0403, 0x0804, 0x0503, 0x0805, 0x0806, 0x0401, 0x0501]))
+        extension(16, () -> _protocols(b, add))
+        extension(43, () -> add(0x020304, 3))
+        extension(45, () -> add(0x0101, 2))
+        add(51, 2)
+        add(38, 2)
+        add(36, 2)
+        add(0x1d, 2)
+        add(32, 2)
+        b.extend_with(cipher.x25519(my._secret))
+    func _record(kind: int, data: bytes, version: int = 0x0303)
+        let h = zero_bytes(5)
+        h[0] = kind
+        h.set_big(1, version, 2)
+        h.set_big(3, data.length(), 2)
+        my.outgoing.extend_with(h)
+        my.outgoing.extend_with(data)
+    func _locked(kind: int, data: bytes)
+        let d = my._out!
+        let plain = data.plus(bytes([kind]))
+        let h = bytes([23, 3, 3, 0, 0])
+        h.set_big(3, plain.length() + 16, 2)
+        my.outgoing.extend_with(h)
+        my.outgoing.extend_with(cipher.seal(my._kind, d.key, d.next(), h, plain))
+    func _direction(secret: bytes) -> Direction = Direction(cipher.expand(secret, "key", zero_bytes(0), if my._kind == "aes" then 16 else 32), cipher.expand(secret, "iv", zero_bytes(0), 12))
+    func _hash() -> bytes = crypto.sha256_bytes(my._said)
+    func _fail(why: text)
+        if my.problem == ""
+            my.problem = why
+        my.closed = true
+        my._state = "failed"
+    ## Sends data to the other side.
+    func send(data: bytes)
+        for at in 0..<data.length() by 16000
+            me._locked(23, data.slice(at, min(at + 16000, data.length())))
+    ## Takes bytes from the network.
+    func feed(data: bytes)
+        my._raw.extend_with(data)
+        while my._raw.length() >= 5 and not my.closed
+            let n = my._raw.big(3, 2)
+            if my._raw.length() < 5 + n
+                return
+            let head = my._raw.slice(0, 5)
+            var body = my._raw.slice(5, 5 + n)
+            my._raw = my._raw.slice(5 + n)
+            var kind = head[0]
+            if kind == 23 and my._in != none
+                let d = my._in!
+                let p = cipher.unseal(my._kind, d.key, d.next(), head, body)
+                if p == none
+                    me._fail("the data was changed on its way")
+                    return
+                body = p!
+                var k = body.length() - 1
+                while k >= 0 and body[k] == 0
+                    k -= 1
+                if k < 0
+                    me._fail("an empty message came")
+                    return
+                kind = body[k]
+                body = body.slice(0, k)
+            match kind
+                20 -> pass
+                21 ->
+                    if body.length() >= 2 and body[1] == 0
+                        my.closed = true
+                    else
+                        me._fail(if body.length() < 2 then "the site has ended the connection" else "the site refuses the connection ({_alerts.get(body[1]) or "reason {body[1]}"})")
+                22 ->
+                    my._messages.extend_with(body)
+                    me._read_messages()
+                23 -> my.incoming.extend_with(body)
+                else ->
+                    me._fail("this is not a safe connection")
+    func _read_messages()
+        while my._messages.length() >= 4 and not my.closed
+            let n = my._messages.big(1, 3)
+            if my._messages.length() < 4 + n
+                return
+            let m = my._messages.slice(0, 4 + n)
+            my._messages = my._messages.slice(4 + n)
+            try
+                me._message(m[0], m)
+            catch e
+                me._fail(e.message)
+    func _message(kind: int, m: bytes)
+        if my.ready # new keys or tickets after the start
+            if kind == 24
+                my._server = cipher.expand(my._server, "traffic upd", zero_bytes(0), 32)
+                my._in = me._direction(my._server)
+            return
+        match my._state
+            "hello" ->
+                if kind != 2
+                    fail "the answer of the site makes no sense"
+                me._hello(m)
+            "wait" ->
+                match kind
+                    8, 13 -> pass
+                    11 ->
+                        var at = 4 + 1 + m[4] + 3
+                        while at + 3 <= m.length()
+                            let size = m.big(at, 3)
+                            my._chain.add(m.slice(at + 3, at + 3 + size))
+                            at += 3 + size
+                            at += 2 + m.big(at, 2)
+                    15 ->
+                        let method = m.big(4, 2)
+                        let signature = m.slice(8, 8 + m.big(6, 2))
+                        let what = bytes(" ".repeat(64) + "TLS 1.3, server CertificateVerify").plus(bytes([0])).plus(me._hash())
+                        if my._chain.is_empty()
+                            fail "the site showed no certificate"
+                        let key = trust.read(my._chain[0]).key
+                        if key == none or not trust.check(key!, method, what, signature)
+                            fail "the site cannot prove that the certificate is its own"
+                        my.warning = trust.verify(my._chain, my.host, my.today)
+                    20 ->
+                        let want = crypto.hmac_bytes(cipher.expand(my._server, "finished", zero_bytes(0), 32), me._hash())
+                        if not crypto.same(want, m.slice(4)) or my._chain.is_empty()
+                            fail "the handshake was changed on its way"
+                        my._said.extend_with(m)
+                        me._finish()
+                        return
+                    else -> fail "the answer of the site makes no sense"
+            else -> pass
+        my._said.extend_with(m)
+    func _hello(m: bytes)
+        if m.slice(6, 38).to_hex() == "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+            fail "the site wants a key exchange that this system does not know"
+        var at = 38 + 1 + m[38]
+        let suite = m.big(at, 2)
+        my._kind = if suite == 0x1303 then "chacha" else "aes"
+        my.cipher_name = if suite == 0x1303 then "TLS 1.3, ChaCha20-Poly1305" else "TLS 1.3, AES-128-GCM"
+        at += 3
+        var share: bytes? = none
+        var new = false
+        if at + 2 <= m.length()
+            let end = at + 2 + m.big(at, 2)
+            at += 2
+            while at + 4 <= end
+                let id = m.big(at, 2)
+                let n = m.big(at + 2, 2)
+                if id == 43
+                    new = m.big(at + 4, 2) == 0x0304
+                if id == 51 and m.big(at + 4, 2) == 0x1d
+                    share = m.slice(at + 8, at + 8 + m.big(at + 6, 2))
+                at += 4 + n
+        if not new
+            fail "the site only knows an older kind of encryption (TLS 1.2 or less)"
+        if share == none or share!.length() != 32 or suite not in [0x1301, 0x1303]
+            fail "the site wants an encryption that this system does not know"
+        my._said.extend_with(m)
+        let hash = me._hash()
+        let empty = crypto.sha256_bytes(zero_bytes(0))
+        let early = cipher.extract(zero_bytes(32), zero_bytes(32))
+        my._handshake = cipher.extract(cipher.expand(early, "derived", empty, 32), cipher.x25519(my._secret, share!))
+        my._client = cipher.expand(my._handshake, "c hs traffic", hash, 32)
+        my._server = cipher.expand(my._handshake, "s hs traffic", hash, 32)
+        my._in = me._direction(my._server)
+        my._state = "wait"
+        my._said = my._said.slice(0, my._said.length() - m.length()) # the caller adds it
+    func _finish()
+        let hash = me._hash()
+        me._record(20, bytes([1]))
+        my._out = me._direction(my._client)
+        let proof = crypto.hmac_bytes(cipher.expand(my._client, "finished", zero_bytes(0), 32), hash)
+        me._locked(22, bytes([20, 0, 0, 32]).plus(proof))
+        let empty = crypto.sha256_bytes(zero_bytes(0))
+        let master = cipher.extract(cipher.expand(my._handshake, "derived", empty, 32), zero_bytes(32))
+        my._client = cipher.expand(master, "c ap traffic", hash, 32)
+        my._server = cipher.expand(master, "s ap traffic", hash, 32)
+        my._out = me._direction(my._client)
+        my._in = me._direction(my._server)
+        my._state = "on"
+        my.ready = true
+    func close()
+        if my.ready and not my.closed
+            me._locked(21, bytes([1, 0]))
+func _nothing()
+    pass
+func _list(add: func(int, int), items: [int])
+    add(items.length() * 2, 2)
+    for i in items
+        add(i, 2)
+func _protocols(b: bytes, add: func(int, int))
+    add(9, 2)
+    add(8, 1)
+    b.extend_with(bytes("http/1.1"))
+let _alerts = {40: "no common encryption", 42: "bad certificate", 47: "it did not understand us", 48: "unknown authority", 50: "it could not read our message", 51: "it could not decrypt our message", 70: "it needs another version of TLS", 80: "it has an internal problem", 112: "it does not know this name"}

@@ -1,0 +1,99 @@
+## SATA disks (AHCI)
+use hardware
+use binary
+use "pci"
+use "drive"
+
+type Port
+    base: int
+    memory: int # command list, received answers, command table, data
+    count: int = 0
+    label: text = ""
+    func name() -> text = my.label
+    func sectors() -> int = my.count
+    func _wait(offset: int, mask: int, milliseconds: int = 2000) -> bool
+        let end = hardware.ticks() + milliseconds
+        while hardware.read(my.base + offset) & mask != 0
+            if hardware.ticks() > end
+                return false
+        return true
+    func start() -> bool
+        hardware.write(my.base + 0x18, hardware.read(my.base + 0x18) & ~0x11)
+        me._wait(0x18, 0xC000, 600)
+        hardware.write(my.base, my.memory)
+        hardware.write(my.base + 4, my.memory >> 32)
+        hardware.write(my.base + 8, my.memory + 0x400)
+        hardware.write(my.base + 12, my.memory >> 32)
+        hardware.write(my.base + 0x30, 0xffffffff)
+        hardware.write(my.base + 0x10, 0xffffffff)
+        hardware.write(my.base + 0x18, hardware.read(my.base + 0x18) | 0x10)
+        me._wait(0x20, 0x88, 3000)
+        hardware.write(my.base + 0x18, hardware.read(my.base + 0x18) | 1)
+        if not me._command(0xEC, 0, 0, 512, false)
+            return false
+        let id = zero_bytes(512)
+        hardware.load(my.memory + 0x1000, id, 0, 512)
+        my.count = if id.u16(166) & 0x400 != 0 then id.u64(200) else id.u32(120)
+        var t = ""
+        for i in 27..46 # letters are stored in pairs, the wrong way round
+            t += char(max(id[i * 2 + 1], 32)) + char(max(id[i * 2], 32))
+        my.label = t.trim()
+        return my.count > 0
+    func _command(command: int, at: int, sectors: int, size: int, write: bool) -> bool
+        let table = my.memory + 0x800
+        hardware.write(my.memory, 5 | (if write then 0x40 else 0) | 0x10000)
+        hardware.write(my.memory + 4, 0)
+        hardware.write(my.memory + 8, table)
+        hardware.write(my.memory + 12, table >> 32)
+        for i in 0..<16
+            hardware.write(table + i * 4, 0)
+        hardware.write(table, 0x8027 | (command << 16))
+        hardware.write(table + 4, (at & 0xffffff) | 0x40000000)
+        hardware.write(table + 8, at >> 24 & 0xffffff)
+        hardware.write(table + 12, sectors)
+        hardware.write(table + 0x80, my.memory + 0x1000)
+        hardware.write(table + 0x84, my.memory >> 32)
+        hardware.write(table + 0x88, 0)
+        hardware.write(table + 0x8C, size - 1)
+        if not me._wait(0x20, 0x88)
+            return false
+        hardware.write(my.base + 0x10, 0xffffffff)
+        hardware.write(my.base + 0x38, 1)
+        if not me._wait(0x38, 1, 8000)
+            return false
+        return hardware.read(my.base + 0x20) & 1 == 0
+    func read(at: int, count: int) -> bytes
+        let out = zero_bytes(count * 512)
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            if not me._command(0x25, at + done, n, n * 512, false)
+                fail error("the disk {my.label} cannot read sector {at + done}", kind: "disk")
+            hardware.load(my.memory + 0x1000, out, done * 512, n * 512)
+            done += n
+        return out
+    func write(at: int, data: bytes)
+        let count = data.length() // 512
+        var done = 0
+        while done < count
+            let n = min(count - done, 128)
+            hardware.store(my.memory + 0x1000, data, done * 512, n * 512)
+            if not me._command(0x35, at + done, n, n * 512, true)
+                fail error("the disk {my.label} cannot write sector {at + done}", kind: "disk")
+            done += n
+    func flush() = me._command(0xEA, 0, 0, 512, false)
+
+func find() -> [drive.Drive]
+    let out: [drive.Drive] = []
+    for d in pci.find(1, 6)
+        d.enable()
+        let base = d.memory(5, 0x1100)
+        hardware.write(base + 4, hardware.read(base + 4) | 0x80000000)
+        let ports = hardware.read(base + 12)
+        for i in 0..<32
+            let p = base + 0x100 + i * 0x80
+            if ports >> i & 1 == 1 and hardware.read(p + 0x28) & 15 == 3 and hardware.read(p + 0x24) == 0x101
+                let x = Port(p, hardware.allocate(0x1000 + 0x10000))
+                if x.start()
+                    out.add(x)
+    return out

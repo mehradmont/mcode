@@ -1,0 +1,136 @@
+## Programs without an operating system: ports, device memory, the screen, and running programs (build with --os)
+
+# All addresses are physical addresses.
+
+## Reads a port of the processor; size is 1, 2 or 4 bytes.
+extern func port_read(port: int, size: int = 1) -> int = "hw_in"
+extern func port_write(port: int, value: int, size: int = 1) = "hw_out"
+## Makes the memory of a device visible before it is used.
+extern func map_device(address: int, size: int) = "hw_map"
+## Reads a number from memory; size is 1, 2, 4 or 8 bytes.
+extern func read(address: int, size: int = 4) -> int = "hw_get"
+extern func write(address: int, value: int, size: int = 4) = "hw_put"
+## Memory for a device: whole pages, one after the other, filled with zeros. Returns the address.
+extern func allocate(size: int) -> int = "hw_alloc"
+extern func release(address: int, size: int) = "hw_free"
+## Copies memory into bytes.
+extern func load(address: int, into: bytes, at: int, count: int) = "hw_load"
+## Copies bytes into memory.
+extern func store(address: int, from: bytes, at: int, count: int) = "hw_store"
+
+## Milliseconds since the start.
+extern func ticks() -> int = "hw_ticks"
+## Microseconds, for measuring short times.
+extern func micros() -> int = "hw_micros"
+## Sleeps until something happens (at most one millisecond).
+extern func wait() = "hw_wait"
+## How long the processor had nothing to do, in microseconds.
+extern func idle_time() -> int = "hw_idle"
+## Waits some microseconds without sleeping; only for devices that need it.
+func pause(microseconds: int)
+    let end = micros() + microseconds
+    while micros() < end
+        pass
+
+## Sets the clock: seconds since 1970. After that the library 'time' works.
+extern func set_time(seconds: float) = "hw_set_time"
+
+extern func _info(kind: int) -> int = "hw_info"
+func screen_width() -> int = _info(0)
+func screen_height() -> int = _info(1)
+func memory_total() -> int = _info(2)
+func memory_used() -> int = _info(3)
+## The serial number of the disk that started the computer.
+func boot_disk() -> int = _info(4)
+func acpi_table() -> int = _info(5)
+func clock_speed() -> int = _info(6)
+## Memory of the kernel's own objects, and how much of it is free.
+func objects_total() -> int = _info(7)
+func objects_free() -> int = _info(8)
+func kernel_size() -> int = _info(9)
+extern func processor_name() -> text = "hw_cpu"
+## Everything that was written with 'say'.
+extern func log_text() -> text = "hw_log"
+## The next byte from the old keyboard and mouse plug (+256 from the mouse), or -1.
+extern func next_input() -> int = "hw_input"
+extern func read_input(on: bool) = "hw_input_on"
+extern func _power(kind: int) = "hw_power"
+func shut_down() = _power(0)
+func restart() = _power(1)
+## Stops everything and shows a last message.
+extern func stop(title: text, message: text) = "hw_panic"
+
+# ---------------------------------------------------------------- programs
+
+## The memory of one program: only it and the kernel can see it.
+type Space
+    id: int
+    ## Makes memory usable; rights: 1 read, 2 write, 4 run (added together).
+    func map(address: int, size: int, rights: int = 3) -> bool = _map(my.id, address, size, rights)
+    func protect(address: int, size: int, rights: int) = _protect(my.id, address, size, rights)
+    func unmap(address: int, size: int) = _unmap(my.id, address, size)
+    ## Reads a number; memory that does not exist reads as 0.
+    func get(address: int, size: int = 8) -> int = _get(my.id, address, size)
+    func set(address: int, value: int, size: int = 8) -> bool = _put(my.id, address, value, size)
+    func read(address: int, count: int) -> bytes?
+        if count < 0 or count > 268435456
+            return none
+        let b = zero_bytes(count)
+        return if _read(my.id, address, b, 0, count) then b else none
+    func read_into(address: int, into: bytes, at: int, count: int) -> bool = _read(my.id, address, into, at, count)
+    func write(address: int, data: bytes) -> bool = _write(my.id, address, data, 0, data.length())
+    func write_part(address: int, data: bytes, at: int, count: int) -> bool = _write(my.id, address, data, at, count)
+    ## A text that ends with a zero.
+    func text(address: int, longest: int = 65536) -> text = _text(my.id, address, longest)
+    ## A text in the 16-bit form of Windows.
+    func wide_text(address: int, longest: int = 1024) -> text = _wide(my.id, address, longest)
+    ## Gives all of its memory back. The space cannot be used after that.
+    func remove() = _drop(my.id)
+extern func _space() -> int = "pr_space"
+extern func _map(s: int, a: int, n: int, r: int) -> bool = "pr_map"
+extern func _protect(s: int, a: int, n: int, r: int) = "pr_protect"
+extern func _unmap(s: int, a: int, n: int) = "pr_unmap"
+extern func _get(s: int, a: int, n: int) -> int = "pr_get"
+extern func _put(s: int, a: int, v: int, n: int) -> bool = "pr_put"
+extern func _read(s: int, a: int, b: bytes, at: int, n: int) -> bool = "pr_read"
+extern func _write(s: int, a: int, b: bytes, at: int, n: int) -> bool = "pr_write"
+extern func _text(s: int, a: int, n: int) -> text = "pr_text"
+extern func _wide(s: int, a: int, n: int) -> text = "pr_wide"
+extern func _drop(s: int) = "pr_drop"
+func new_space() -> Space = Space(_space())
+
+## Why a thread came back to the kernel.
+choice Stop
+    TimeOver
+    Call(number: int, arguments: int)
+    Failed(reason: int, address: int)
+## The state of the processor for one program.
+type Thread
+    _c: ptr
+    ## Runs until the program calls the kernel, makes a mistake, or its short time is over.
+    func run() -> Stop
+        let v = _run(my._c)
+        if v == 256
+            return Call(_reg(my._c, 0), _reg(my._c, 2))
+        return if v >= 32 then TimeOver else Failed(v, _reg(my._c, 9))
+    func set_result(value: int) = _set(my._c, 0, value)
+    ## Where the program is, and its stack.
+    func position() -> int = _reg(my._c, 6)
+    func stack() -> int = _reg(my._c, 5)
+    ## 0 rax, 1 rcx, 2 rdx, 3 r8, 4 r9, 5 rsp, 6 rip, 7 reason, 8 error, 9 address, 10 rbx, 11 r10
+    func register(number: int) -> int = _reg(my._c, number)
+    func set_register(number: int, value: int) = _set(my._c, number, value)
+    ## The whole state of the processor in 1232 bytes, as Windows programs know it.
+    func context() -> bytes
+        let b = zero_bytes(1232)
+        _context(my._c, b, false)
+        return b
+    func set_context(b: bytes) = _context(my._c, b, true)
+    func remove() = _end(my._c)
+extern func _thread(s: int, start: int, stack: int, block: int) -> ptr = "pr_thread"
+extern func _run(c: ptr) -> int = "pr_run"
+extern func _reg(c: ptr, r: int) -> int = "pr_reg"
+extern func _set(c: ptr, r: int, v: int) = "pr_set"
+extern func _context(c: ptr, b: bytes, set: bool) = "pr_context"
+extern func _end(c: ptr) = "pr_end"
+func new_thread(space: Space, start: int, stack: int, block: int) -> Thread = Thread(_thread(space.id, start, stack, block))

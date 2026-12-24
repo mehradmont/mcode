@@ -1,0 +1,114 @@
+## The classic keyboard and mouse plug; laptops and virtual computers have it inside
+use hardware
+use "input"
+
+let _keys = ["", "esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "backspace", "tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", "enter", "ctrl", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "`", "shift", "\\", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "shift", "pad *", "alt", "space", "caps", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "num", "scroll", "pad 7", "pad 8", "pad 9", "pad -", "pad 4", "pad 5", "pad 6", "pad +", "pad 1", "pad 2", "pad 3", "pad 0", "pad .", "", "", "\\", "f11", "f12"]
+let _more = {0x1C: "enter", 0x1D: "ctrl", 0x35: "/", 0x38: "alt", 0x47: "home", 0x48: "up", 0x49: "page up", 0x4B: "left", 0x4D: "right", 0x4F: "end", 0x50: "down", 0x51: "page down", 0x52: "insert", 0x53: "delete", 0x5B: "super", 0x5C: "super", 0x5D: "menu", 0x5E: "power"}
+
+type Plug
+    extended = false
+    packet: [int] = []
+    size = 3 # bytes from the mouse for one movement
+    mouse = false
+    keyboard = false
+    _last = 0
+let plug = Plug()
+
+func _ready_to_write() -> bool
+    repeat 2000
+        if hardware.port_read(0x64) & 2 == 0
+            return true
+        hardware.pause(20)
+    return false
+func _answer(milliseconds: int = 60) -> int
+    let end = hardware.micros() + milliseconds * 1000
+    while hardware.micros() < end
+        if hardware.port_read(0x64) & 1 != 0
+            return hardware.port_read(0x60)
+    return -1
+func _command(c: int)
+    _ready_to_write()
+    hardware.port_write(0x64, c)
+func _send(b: int)
+    _ready_to_write()
+    hardware.port_write(0x60, b)
+func _mouse(b: int) -> int
+    _command(0xD4)
+    _send(b)
+    return _answer()
+
+func start() -> text
+    if hardware.port_read(0x64) == 0xFF
+        return "no old keyboard plug"
+    _command(0xAD)
+    _command(0xA7)
+    repeat 32 # forget old bytes
+        if hardware.port_read(0x64) & 1 != 0
+            hardware.port_read(0x60)
+    _command(0x20)
+    let c = _answer()
+    if c < 0
+        return "the keyboard plug does not answer"
+    _command(0x60)
+    _send((c | 0x40) & ~0x33) # translate key codes, no interrupts, both clocks on
+    _command(0xAE)
+    _command(0xA8)
+    plug.keyboard = true
+    if _mouse(0xF6) == 0xFA
+        plug.mouse = true
+        for rate in [200, 100, 80] # this row of numbers turns the wheel on
+            _mouse(0xF3)
+            _mouse(rate)
+        _mouse(0xF2)
+        if _answer() == 3
+            plug.size = 4
+        _mouse(0xF3)
+        _mouse(100)
+        _mouse(0xF4)
+    _send(0xF4)
+    _answer()
+    hardware.read_input(true)
+    return "keyboard" + (if plug.mouse then " and mouse" + (if plug.size == 4 then " with wheel" else "") else "")
+
+func poll()
+    while true
+        let b = hardware.next_input()
+        if b < 0
+            return
+        if b >= 256
+            _mouse_byte(b & 255)
+        else
+            _key_byte(b)
+
+func _key_byte(b: int)
+    if b == 0xE0
+        plug.extended = true
+        return
+    if b == 0xE1 or b == 0xFA or b == 0xFE or b == 0
+        return
+    let code = b & 127
+    let name = if plug.extended then _more.get(code) or "" else _keys.get(code) or ""
+    plug.extended = false
+    if name != ""
+        input.state.key(name, b & 128 == 0)
+
+func _mouse_byte(b: int)
+    let now = hardware.ticks()
+    if now - plug._last > 200 # a new movement starts after a pause
+        plug.packet.clear()
+    plug._last = now
+    if plug.packet.is_empty() and b & 8 == 0
+        return
+    plug.packet.add(b)
+    if plug.packet.length() < plug.size
+        return
+    let p = plug.packet
+    if p[0] & 0xC0 == 0
+        let dx = p[1] - (if p[0] & 16 != 0 then 256 else 0)
+        let dy = p[2] - (if p[0] & 32 != 0 then 256 else 0)
+        if dx != 0 or dy != 0
+            input.state.move(dx, -dy)
+        if plug.size == 4 and p[3] != 0
+            input.state.wheel(-(if p[3] > 127 then p[3] - 256 else p[3]))
+        input.state.press(p[0] & 7)
+    plug.packet = []

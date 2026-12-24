@@ -1,0 +1,106 @@
+## Looking at pictures
+use canvas
+use image
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+use "../system/storage"
+use "../system/settings"
+
+let endings = [".png", ".jpg", ".jpeg", ".bmp", ".gif"]
+type Viewer
+    path: text
+    picture: canvas.Canvas? = none
+    problem = ""
+    zoom = 0.0 # 0 = as large as the window
+    x = 0.0
+    y = 0.0
+    window: shell.Window? = none
+    _grab: (int, int) = (0, 0)
+    func title() -> text = storage.name_of(my.path)
+    func tile() -> text = "viewer"
+    func tick() -> bool = false
+    func closing() -> bool = true
+    func load(path: text)
+        my.path = path
+        my.zoom = 0
+        my.x = 0
+        my.y = 0
+        my.problem = ""
+        try
+            let i = image.decode(storage.read(path))
+            my.picture = canvas.from_rgba(i.width, i.height, i.pixels)
+        catch e
+            my.picture = none
+            my.problem = e.message
+    func step(n: int)
+        let all = storage.list(storage.parent(my.path)).filter(i -> storage.ending(i.path) in endings)
+        let i = all.find_index(k -> k.path == my.path) or 0
+        if all.length() > 1
+            me.load(all[(i + n + all.length()) % all.length()].path)
+    func draw(u: ui.Ui)
+        let t = theme.now
+        let h = u.height - 50
+        u.c.fill(0, 0, u.width, h, if t.dark then 0xff0a0f18 else 0xffdfe5eb)
+        if u.key != none
+            match u.key!.name
+                "left" -> me.step(-1)
+                "right", "space" -> me.step(1)
+                "=", "pad +" -> my.zoom = me._scale(u.width, h) * 1.25
+                "-", "pad -" -> my.zoom = me._scale(u.width, h) / 1.25
+                "0" -> my.zoom = 0
+                else -> pass
+        if my.picture != none
+            let p = my.picture!
+            if u.wheel != 0 and u.over(0, 0, u.width, h)
+                my.zoom = clamp(me._scale(u.width, h) * (if u.wheel > 0 then 1.2 else 1 / 1.2), 0.05, 20.0)
+            let k = me._scale(u.width, h)
+            if u.area("picture", 0, 0, u.width, h) and u.double
+                my.zoom = 0
+            if u.clicked and u.over(0, 0, u.width, h)
+                my._grab = (u.x, u.y)
+            if u.pressed == "picture" and u.down
+                my.x += u.x - my._grab.0
+                my.y += u.y - my._grab.1
+                my._grab = (u.x, u.y)
+            if my.zoom == 0
+                my.x = 0
+                my.y = 0
+            let w = p.width * k
+            let ph = p.height * k
+            let old = u.c.clip(0, 0, u.width, h)
+            u.c.draw_scaled(p, (u.width - w) / 2 + my.x, (h - ph) / 2 + my.y, w, ph)
+            u.c.unclip(old)
+        else
+            u.icon("alert", u.width // 2 - 20, h // 2 - 50, 40, t.faint)
+            u.text(my.problem, 20, h // 2 + 6, 13.5, t.soft, none, "center", u.width - 40)
+        u.c.fill(0, h, u.width, 50, t.panel)
+        u.c.fill(0, h, u.width, 1, t.line)
+        let m = u.width // 2
+        if u.tool("chevron-left", m - 92, h + 8, 34)
+            me.step(-1)
+        if u.tool("zoom-out", m - 54, h + 8, 34)
+            my.zoom = me._scale(u.width, h) / 1.25
+        if u.tool("zoom-in", m - 16, h + 8, 34)
+            my.zoom = me._scale(u.width, h) * 1.25
+        if u.tool("maximize-2", m + 22, h + 8, 34)
+            my.zoom = 0
+        if u.tool("chevron-right", m + 60, h + 8, 34)
+            me.step(1)
+        if my.picture != none
+            u.text("{my.picture!.width} x {my.picture!.height}   {round(me._scale(u.width, h) * 100)}%", 16, h + 17, 12.5, t.soft)
+        if u.width > 520 and u.button("Set as wallpaper", u.width - 160, h + 9, 146, 32, "flat", "image")
+            use_as_wallpaper(my.path)
+    func _scale(w: int, h: int) -> float
+        if my.zoom > 0 or my.picture == none
+            return max(my.zoom, 0.01)
+        let p = my.picture!
+        return min(1.0, min((w - 24) / p.width, (h - 24) / p.height))
+func use_as_wallpaper(path: text)
+    settings.now.wallpaper = path
+    settings.save()
+    shell.refresh_wallpaper()
+func open(path: text)
+    let v = Viewer(path)
+    v.load(path)
+    v.window = shell.open(v, 720, 520)

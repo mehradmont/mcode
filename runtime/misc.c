@@ -28,3 +28,10 @@ void sb_add(void *b, mc_text t) { mc_buf_add(b, t); }
 i64 sb_len(void *b) { return ((mc_buf*)b)->n; }
 mc_text sb_text(void *b) { mc_buf *x = b; return x->n ? mc_mk(x->p, x->n) : MC_LIT(""); }
 i64 by_find(mc_bytes *b, mc_text t, i64 from) { if (from < 0) from = 0; for (i64 i = from; i + t.n <= b->len; i++) { u8 *q = memchr(b->data + i, t.p[0], b->len - t.n - i + 1); if (!q) return -1; i = q - b->data; if (memcmp(q, t.p, t.n) == 0) return i; } return -1; }
+/* numbers inside bytes, lowest byte first */
+static void span(mc_bytes *b, i64 at, i64 n) { if (at < 0 || n < 0 || at + n > b->len) mc_fail_kind("index", NULL, "%lld bytes at position %lld do not fit into %lld bytes", n, at, b->len); }
+i64 by_get(mc_bytes *b, i64 at, i64 size) { span(b, at, size); u64 v = 0; memcpy(&v, b->data + at, size); return (i64)v; }
+void by_put(mc_bytes *b, i64 at, i64 v, i64 size) { span(b, at, size); memcpy(b->data + at, &v, size); }
+void by_copy(mc_bytes *d, i64 at, mc_bytes *s, i64 from, i64 n) { span(d, at, n); span(s, from, n); memmove(d->data + at, s->data + from, n); }
+void by_fill(mc_bytes *b, i64 at, i64 n, i64 v) { span(b, at, n); memset(b->data + at, (int)v, n); }
+i64 by_sum16(mc_bytes *b, i64 at, i64 n, i64 start) { span(b, at, n); u64 s = (u64)start; for (i64 i = 0; i + 1 < n; i += 2) s += (u32)b->data[at + i] << 8 | b->data[at + i + 1]; if (n & 1) s += (u32)b->data[at + n - 1] << 8; while (s >> 16) s = (s & 0xffff) + (s >> 16); return (i64)s; }

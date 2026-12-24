@@ -1,0 +1,8 @@
+These are programs for 64-bit Windows, made with Mcode on Windows.
+They run here and on Windows without any change:
+
+Hello.exe       01_hello.mcode, for the terminal
+Calculator.exe  05_calculator_window.mcode
+Breakout.exe    08_game_breakout.mcode
+
+Their source is in the folder "examples" of Mcode. Copy your own programs here.

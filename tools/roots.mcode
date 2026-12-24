@@ -1,0 +1,13 @@
+# Packs the certificate authorities that Mozilla trusts into one file for Mcode OS:
+#   mcode run tools/roots.mcode /usr/share/ca-certificates/mozilla os/assets/roots.bin
+use files
+use encoding
+use path
+let out = zero_bytes(0)
+var n = 0
+for f in files.list(args()[0]).sort()
+    let t = files.read(path.join(args()[0], f))
+    out.extend_with(encoding.from_base64(t.between("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")!.replace("\n", "")))
+    n += 1
+files.write_bytes(args()[1], out)
+say "{n} certificates, {out.length() // 1024} KB"

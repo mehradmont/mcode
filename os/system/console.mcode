@@ -1,0 +1,64 @@
+## Text in and out for a program: the terminal shows it, the program writes it
+use "../drivers/input"
+
+let _back = char(8)
+type Console
+    lines: [text] = [""]
+    waiting: [text] = [] # finished input lines for the program
+    raw = false # the program reads single keys
+    keys: [input.Key] = []
+    ended = false # no more input will come
+    changed = true
+    returned = false # the next letter goes to the start of the line
+    title: text = ""
+    width = 80 # letters in a line of the window
+    logged = false # every line is written into the log of the system too
+    _noted = 0
+    ## Writes text; colors use the usual codes (ESC [ 31 m).
+    func write(t: text)
+        my.changed = true
+        var rest = t
+        while true
+            let n = rest.find("\n")
+            me._put(if n == none then rest else rest.take(n!))
+            if n == none
+                break
+            my.lines.add("")
+            my.returned = false
+            rest = rest.drop(n! + 1)
+        if my.logged
+            while my._noted < my.lines.length() - 1
+                say "| {my.lines[my._noted]}"
+                my._noted += 1
+        if my.lines.length() > 3000 and not my.logged
+            my.lines = my.lines.slice(500)
+    func _put(t0: text)
+        var t = t0
+        if "\e[2J" in t or "\e[H" in t or "\e[3J" in t
+            my.lines = [""]
+            t = t.replace("\e[2J", "").replace("\e[H", "").replace("\e[3J", "").replace("\e[1;1H", "")
+        if t.ends_with("\r")
+            t = t.take(t.length() - 1)
+            if t != ""
+                me._add(t)
+            my.returned = true
+            return
+        if "\r" in t
+            my.lines[-1] = t.drop(t.find_last("\r")! + 1)
+            return
+        if t != ""
+            me._add(t)
+    func _add(t: text)
+        if my.returned
+            my.lines[-1] = ""
+            my.returned = false
+        if _back in t
+            for c in t.chars()
+                let l = my.lines[-1]
+                my.lines[-1] = if c == _back then l.take(max(0, l.length() - 1)) else l + c
+        else
+            my.lines[-1] = my.lines[-1] + t
+    func say(t: text) = me.write(t + "\n")
+    func clear()
+        my.lines = [""]
+        my.changed = true

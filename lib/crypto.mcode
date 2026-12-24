@@ -11,6 +11,11 @@ extern func _random(n: int) -> bytes = "cr_random"
 ## The SHA-256 hash of a text or bytes, as hexadecimal text.
 func sha256(data) -> text = _hash(2, bytes(data)).to_hex()
 func sha512(data) -> text = _hash(3, bytes(data)).to_hex()
+func sha384(data) -> text = _hash(4, bytes(data)).to_hex()
+## A hash as bytes; bits is 256, 384 or 512.
+func hash_bytes(data: bytes, bits: int = 256) -> bytes = _hash(if bits == 384 then 4 else if bits == 512 then 3 else 2, data)
+## AES in counter mode, the building block of many protocols. The key has 16 or 32 bytes, the counter 16.
+func aes_counter(key: bytes, counter: bytes, data: bytes) -> bytes = _aes(key, counter, data)
 ## SHA-1 (only for old formats, no longer safe).
 func sha1(data) -> text = _hash(1, bytes(data)).to_hex()
 ## MD5 (only for checksums, no longer safe).

@@ -1,0 +1,115 @@
+## Mines
+use hardware
+use canvas
+use random
+use "../ui/shell"
+use "../ui/theme"
+use "../ui/ui"
+
+let _levels = [("Easy", 9, 9, 10), ("Medium", 16, 12, 30), ("Hard", 22, 14, 60)]
+type Mines
+    level = 0
+    w = 9
+    h = 9
+    count = 10
+    mines: {int} = {}
+    seen: {int} = {}
+    flags: {int} = {}
+    state = "new" # new, on, won, lost
+    began = 0
+    took = 0
+    window: shell.Window? = none
+    func title() -> text = "Mines"
+    func tile() -> text = "mines"
+    func closing() -> bool = true
+    func tick() -> bool = my.state == "on" and (hardware.ticks() - my.began) // 1000 != my.took
+    func start(level: int)
+        my.level = level
+        let (_, w, h, n) = _levels[level]
+        my.w = w
+        my.h = h
+        my.count = n
+        my.mines = {}
+        my.seen = {}
+        my.flags = {}
+        my.state = "new"
+        my.took = 0
+    func _around(i: int) -> [int]
+        let x = i % my.w
+        let y = i // my.w
+        return [b * my.w + a for b in max(0, y - 1)..min(my.h - 1, y + 1) for a in max(0, x - 1)..min(my.w - 1, x + 1) if a != x or b != y]
+    func number(i: int) -> int = me._around(i).filter(k -> k in my.mines).length()
+    func open_(i: int)
+        if my.state == "new" # the first field is always safe
+            let safe = me._around(i) + [i]
+            while my.mines.length() < my.count
+                let k = random.int(0, my.w * my.h - 1)
+                if k not in safe
+                    my.mines.add(k)
+            my.state = "on"
+            my.began = hardware.ticks()
+        if my.state != "on" or i in my.flags
+            return
+        if i in my.mines
+            my.state = "lost"
+            return
+        let todo = [i]
+        while not todo.is_empty()
+            let k = todo.pop()
+            if k in my.seen
+                continue
+            my.seen.add(k)
+            if me.number(k) == 0
+                todo.add_all(me._around(k).filter(n -> n not in my.seen))
+        if my.seen.length() == my.w * my.h - my.count
+            my.state = "won"
+    func draw(u: ui.Ui)
+        let t = theme.now
+        if my.state == "on"
+            my.took = (hardware.ticks() - my.began) // 1000
+        let l = u.choice(_levels.map(x -> x.0), my.level, 14, 12, 220, 32)
+        if l != my.level
+            me.start(l)
+        u.icon("flag", u.width - 190, 19, 17, t.danger)
+        u.text("{my.count - my.flags.length()}", u.width - 166, 18, 15.0, t.text, theme.bold)
+        u.icon("timer", u.width - 126, 19, 17, t.soft)
+        u.text("{my.took}", u.width - 102, 18, 15.0, t.text, theme.bold)
+        if u.tool("refresh-cw", u.width - 46, 12)
+            me.start(my.level)
+        let s = min((u.width - 28) // my.w, (u.height - 92) // my.h)
+        let ox = (u.width - s * my.w) // 2
+        let oy = 56
+        let ink = [0, 0xff4c9bf5, 0xff58c98b, 0xffff6b6b, 0xffa07bf0, 0xfff0a830, 0xff2bb8b3, 0xffe6ecf6, 0xff93a3bd]
+        for i in 0..<my.w * my.h
+            let x = ox + i % my.w * s
+            let y = oy + i // my.w * s
+            let over = u.over(x, y, s, s)
+            if over and u.right and my.state in ["on", "new"] and i not in my.seen
+                if i in my.flags
+                    my.flags.remove(i)
+                else
+                    my.flags.add(i)
+                u.change()
+            if u.area("m{i}", x, y, s, s)
+                me.open_(i)
+            let shown = i in my.seen or (my.state == "lost" and i in my.mines)
+            u.c.round(x + 1, y + 1, s - 2, s - 2, 5.0, if shown then t.panel else if over then t.press else t.raised)
+            if my.state == "lost" and i in my.mines
+                u.icon("bomb", x + (s - 18) // 2, y + (s - 18) // 2, 18, t.danger)
+            else if i in my.flags
+                u.icon("flag", x + (s - 16) // 2, y + (s - 16) // 2, 16, t.danger)
+            else if i in my.seen
+                let n = me.number(i)
+                if n > 0
+                    u.text("{n}", x, y + (s - 20) // 2, 15.0, ink[n], theme.bold, "center", s)
+        let m = match my.state
+            "won" -> "All mines found in {my.took} seconds!"
+            "lost" -> "That was a mine. Press the arrow to try again."
+            "new" -> "Left button opens, right button puts a flag."
+            else -> ""
+        u.text(m, 0, u.height - 27, 13.0, if my.state == "won" then t.good else t.soft, none, "center", u.width)
+func open()
+    let g = Mines()
+    g.window = shell.open(g, 470, 500)
+    g.window!.least_width = 430
+    g.window!.least_height = 380

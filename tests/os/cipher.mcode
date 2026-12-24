@@ -1,0 +1,43 @@
+# The cryptography of Mcode OS against the numbers of the official documents and against OpenSSL
+use "../../os/net/cipher"
+use binary
+use crypto
+use process
+use files
+
+func hex(t: text) -> bytes
+    let s = t.replace(" ", "").replace("\n", "")
+    let b = zero_bytes(s.length() // 2)
+    for i in 0..<b.length()
+        b[i] = int("0x" + s.slice(i * 2, i * 2 + 2))
+    return b
+
+test "x25519 (RFC 7748)"
+    assert cipher.x25519(hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"), hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")).to_hex() == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+    let a = hex("77076d0a7318a57d3c16c17251b26645f4c5d1ee4c2c8f5d3b5e8f8ab9d1f3a1")
+    let b = crypto.random_bytes(32)
+    assert cipher.x25519(a, cipher.x25519(b)) == cipher.x25519(b, cipher.x25519(a))
+
+test "chacha20-poly1305 (RFC 8439)"
+    let key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce = hex("070000004041424344454647")
+    let extra = hex("50515253c0c1c2c3c4c5c6c7")
+    let t = bytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    let c = cipher.seal("chacha", key, nonce, extra, t)
+    assert c.slice(c.length() - 16).to_hex() == "1ae10b594f09e26a7e902ecbd0600691" and c.slice(0, 8).to_hex() == "d31a8d34648e60db"
+    assert cipher.unseal("chacha", key, nonce, extra, c)! == t
+    c[5] = c[5] ^ 1
+    assert cipher.unseal("chacha", key, nonce, extra, c) == none
+
+test "aes-128-gcm"
+    let key = hex("feffe9928665731c6d6a8f9467308308")
+    let nonce = hex("cafebabefacedbaddecaf888")
+    let extra = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let t = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let c = cipher.seal("aes", key, nonce, extra, t)
+    assert c.slice(c.length() - 16).to_hex() == "5bc94fbc3221a5db94fae95ae7121a47" and c.slice(0, 8).to_hex() == "42831ec221777424"
+    assert cipher.unseal("aes", key, nonce, extra, c)! == t
+
+test "hashes"
+    assert crypto.sha384("abc") == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    assert crypto.sha512("abc").starts_with("ddaf35a193617aba") and crypto.sha384("x".repeat(500)) == process.run("printf 'x%.0s' $(seq 500) | sha384sum").output.before(" ")

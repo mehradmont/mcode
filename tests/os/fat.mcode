@@ -1,0 +1,139 @@
+# The FAT32 file system of Mcode OS, checked against a simple model and against fsck.vfat
+use "../../os/system/fat"
+use "../../os/drivers/drive"
+use files
+use process
+use random
+use binary
+
+func check_disk(name: text)
+    let r = process.run("fsck.vfat -n {name}")
+    if not r.ok()
+        say r.output
+    assert r.ok()
+
+func noise(n: int) -> bytes
+    let b = zero_bytes(n)
+    let s = random.int(1, 250)
+    for i in 0..<n
+        b[i] = i * s + i // 251 & 255
+    return b
+
+test "many random changes"
+    random.seed(11)
+    process.run("rm -f /tmp/mcfat.img; mkfs.vfat -F 32 -s 1 -C /tmp/mcfat.img 40000")
+    let d = drive.Memory(files.read_bytes("/tmp/mcfat.img"))
+    let v = fat.volumes(d)[0]
+    v.writable = true
+    let free = v.free_space()
+    let model: {text: bytes} = {}
+    let folders: {text: int} = {"": v.root}
+    let names = ["a.txt", "READ ME.md", "سلام دنیا.txt", "a rather long file name with many letters.data", "x", "Mixed.Case.Name.tar.gz", "emoji 😀.png", "B.TXT", ".hidden"]
+    for step in 1..900
+        let dir = random.pick(folders.keys())
+        let name = random.pick(names) + (if random.chance(0.6) then "" else "{random.int(1, 40)}")
+        let path = dir + "/" + name
+        let old = v.find(folders[dir], name)
+        assert (old != none) == (path in model or path in folders)
+        match random.int(1, 10)
+            1, 2, 3 ->
+                if old == none
+                    let b = noise(random.pick([0, 1, 511, 512, 513, 3000, 20000]))
+                    let f = v.open_file(v.add(folders[dir], name, false))
+                    f.write(0, b)
+                    f.save()
+                    model[path] = b
+            4, 5, 6 ->
+                if old != none and not old.folder
+                    let f = v.open_file(old)
+                    let at = random.int(0, old.size + 700)
+                    let b = noise(random.int(1, 5000))
+                    f.write(at, b)
+                    f.save()
+                    let all = zero_bytes(max(model[path].length(), at + b.length()))
+                    all.copy_from(0, model[path], 0, model[path].length())
+                    all.copy_from(at, b, 0, b.length())
+                    model[path] = all
+            7 ->
+                if old != none and not old.folder
+                    let f = v.open_file(old)
+                    let n = random.int(0, old.size + 100)
+                    f.resize(n)
+                    f.save()
+                    let all = zero_bytes(n)
+                    all.copy_from(0, model[path], 0, min(n, model[path].length()))
+                    model[path] = all
+            8 ->
+                if old != none and not old.folder
+                    v.remove(old)
+                    model.remove(path)
+            9 ->
+                if old == none and folders.length() < 12
+                    folders[path] = v.new_folder(folders[dir], name).first
+            else ->
+                if old != none and not old.folder
+                    let to = random.pick(folders.keys())
+                    let new = "moved {random.int(1, 200)}.bin"
+                    if v.find(folders[to], new) == none
+                        v.move(old, folders[to], new)
+                        model[to + "/" + new] = model[path]
+                        model.remove(path)
+        if step % 300 == 0
+            v.flush()
+            files.write_bytes("/tmp/mcfat.img", d.data)
+            check_disk("/tmp/mcfat.img")
+    # a fresh look at the same disk
+    let w = fat.volumes(d)[0]
+    var seen = 0
+    func walk(folder: int, path: text)
+        for e in w.list(folder)
+            let p = path + "/" + e.name
+            if e.folder
+                assert p in folders
+                walk(e.first, p)
+            else
+                assert p in model and w.open_file(e).read(0, e.size) == model[p] and e.size == model[p].length()
+                seen += 1
+    walk(w.root, "")
+    assert seen == model.length() and seen > 20 and w.free_space() == v.free_space()
+    # another program reads the same names and contents
+    let p = [k for k in model.keys() if model[k].length() > 2000 and k.count("/") == 1][0]
+    process.run("mcopy -n -i /tmp/mcfat.img '::{p}' /tmp/mcfat.out")
+    assert files.read_bytes("/tmp/mcfat.out") == model[p]
+    # deleting everything gives all space back
+    v.writable = true
+    for e in v.list(v.root)
+        v.remove(e)
+    files.write_bytes("/tmp/mcfat.img", d.data)
+    check_disk("/tmp/mcfat.img")
+    assert v.free_space() >= free - 30 * 512
+
+test "limits"
+    let d = drive.Memory(files.read_bytes("/tmp/mcfat.img"))
+    let v = fat.volumes(d)[0]
+    func fails(f: func()) -> text
+        try
+            f()
+        catch e
+            return e.message
+        return ""
+    assert "only for reading" in fails(() -> v.new_folder(v.root, "a"))
+    v.writable = true
+    let a = v.new_folder(v.root, "a")
+    let b = v.new_folder(a.first, "b")
+    assert "into itself" in fails(() -> v.move(a, b.first, "c")) and "exists already" in fails(() -> v.new_folder(v.root, "A"))
+    assert "cannot contain" in fails(() -> v.add(v.root, "a:b", false)) and "possible name" in fails(() -> v.add(v.root, " ", false))
+    let f = v.open_file(v.add(a.first, "big", false))
+    assert "full" in fails(() -> f.write(0, zero_bytes(41000000)))
+
+test "formatting"
+    let d = drive.Memory(zero_bytes(40 * 1048576))
+    fat.format(d, "FRESH")
+    let v = fat.volumes(d)[0]
+    v.writable = true
+    let f = v.open_file(v.add(v.root, "hello.txt", false))
+    f.write(0, bytes("hi"))
+    f.save()
+    files.write_bytes("/tmp/mcfat.img", d.data)
+    check_disk("/tmp/mcfat.img")
+    assert "hello" in process.run("mdir -i /tmp/mcfat.img ::").output and v.label == "FRESH"

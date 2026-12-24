@@ -1,0 +1,65 @@
+# Tests Mcode OS in four virtual computers at the same time. Run it in the main folder of the project:
+#   mcode run tools/test-os.mcode [folder for its files]
+# It needs QEMU with UEFI (OVMF). With MinGW-w64 and Go it also builds and runs programs for Windows.
+use files
+use path
+use process
+use system
+use time
+
+let work = if args().is_empty() then path.join(files.temp(), "mcode-os-test") else args()[0]
+let mcode = system.env("MCODE") or "mcode"
+func must(command: text)
+    let r = process.run(command)
+    if not r.ok()
+        say "FAILED: {command}\n{r.output}{r.errors}"
+        system.exit(1)
+func have(tool: text) -> bool = process.run("command -v {tool}").ok()
+files.create_folder(work)
+process.run("rm -rf {process.quote(path.join(work, "disk"))}")
+files.copy("os/disk", path.join(work, "disk"))
+let programs = path.join(work, "disk", "Programs")
+let gcc = have("x86_64-w64-mingw32-gcc")
+if gcc
+    must("x86_64-w64-mingw32-gcc -O2 -s tests/os/programs/system.c -o {programs}/system.exe -lm")
+    must("x86_64-w64-mingw32-gcc -O1 -s tests/os/programs/fault.c -o {programs}/fault.exe")
+    must("x86_64-w64-mingw32-g++ -O2 -s -static tests/os/programs/cpp.cpp -o {programs}/cpp.exe")
+let go = have("go")
+if go
+    must("cd tests/os/programs && GOOS=windows GOARCH=amd64 GO111MODULE=off go build -ldflags '-s -w' -o {path.absolute(programs)}/gohello.exe gohello.go")
+var script = "# log\ninfo\necho one two > a.txt\ncat a.txt | wc\ncp a.txt b.txt\nmkdir box\nmv b.txt box/c.txt\nls box\ncat box/c.txt\nrm -r box\ncalc sqrt(2)^2 + 40\nHello\nwait 2\nip\n"
+if gcc
+    script += "system\ncpp\nfault\n"
+if go
+    script += "gohello\n"
+script += "ls -l /Programs\necho all commands ran\nshutdown\n"
+files.create_folder(path.join(work, "disk", "System"))
+files.write(path.join(work, "disk", "System", "start.sh"), script)
+files.write(path.join(work, "disk", "System", "settings.json"), "\{\"welcome\": false\}")
+must("{mcode} build os/main.mcode --os --disk {work}/disk -o {work}/a.img")
+must("{mcode} build tools/vm.mcode -o {work}/vm")
+
+let wanted = ["desktop ready", "| Hello", "| 1 lines, 2 words", "| c.txt", "| one two", "| 42", "| address   10.0.2.15", "| all commands ran"] + (if gcc then ["questions, 0 wrong", "caught: from the bottom", "threads: 80000 120", "sleep ok", "fault.exe was stopped: it used memory"] else []) + (if go then ["| sum 30", "| written by Go"] else [])
+let kinds = ["ahci", "nvme", "ide", "usb"]
+let began = time.now()
+for (i, k) in kinds.indexed()
+    files.copy("{work}/a.img", "{work}/{k}.img")
+    process.start("{work}/vm {work}/{k}.img net=on disk={k} port={4700 + i} until 'all commands ran' wait 2 > {work}/{k}.out 2>&1; echo done > {work}/{k}.end")
+var wrong = 0
+for k in kinds
+    var waited = 0
+    while not files.exists("{work}/{k}.end") and waited < 900
+        time.sleep(0.1)
+        waited += 1
+    files.delete("{work}/{k}.end")
+    let log = files.read("{work}/{k}.img.log")
+    let missing = wanted.filter(w -> w not in log)
+    if missing.is_empty() and "PANIC" not in log
+        say "ok    {k}"
+    else
+        wrong += 1
+        say "WRONG {k}: missing {missing}"
+        for l in log.lines().filter(l -> l.starts_with("| WRONG") or "panic" in l.lower())
+            say "      {l}"
+say "{kinds.length()} computers, {wrong} wrong, {wanted.length()} checks each"
+system.exit(wrong)

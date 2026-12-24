@@ -1,0 +1,107 @@
+## Keyboard and mouse events, whatever device they come from
+use hardware
+
+## A pressed key: its name ("a", "enter", "left", "f5") and the letter it writes ("" for none).
+type Key
+    name: text
+    letter: text
+    ctrl: bool
+    shift: bool
+    alt: bool
+    super: bool
+    again: bool = false # it is held down
+    ## For shortcuts: "ctrl+shift+s"
+    func combo() -> text = (if my.super then "super+" else "") + (if my.ctrl then "ctrl+" else "") + (if my.alt then "alt+" else "") + (if my.shift then "shift+" else "") + my.name
+
+choice Event
+    Press(key: Key)
+    Release(name: text)
+    Move
+    Down(button: int) # 0 left, 1 right, 2 middle
+    Up(button: int)
+    Wheel(steps: int)
+
+type State
+    x: int = 400
+    y: int = 300
+    width: int = 800
+    height: int = 600
+    buttons: int = 0
+    caps = false
+    speed = 1.0
+    held: {text} = {}
+    queue: [Event] = []
+    last: Key? = none
+    _repeat_at = 0
+    _part_x = 0.0
+    _part_y = 0.0
+
+    func key(name: text, down: bool)
+        if not down
+            my.held.remove(name)
+            if my.last != none and my.last!.name == name
+                my.last = none
+            my.queue.add(Release(name))
+            return
+        if name in my.held
+            return
+        my.held.add(name)
+        if name == "caps"
+            my.caps = not my.caps
+        let k = me._make(name)
+        my.queue.add(Press(k))
+        my.last = if name in ["shift", "ctrl", "alt", "super", "caps"] then my.last else k
+        my._repeat_at = hardware.ticks() + 420
+    func has(name: text) -> bool = name in my.held
+    func _make(name: text) -> Key
+        let shift = me.has("shift")
+        var letter = ""
+        if name.length() == 1
+            letter = if shift then (shifted.get(name) or name.upper()) else name
+            if my.caps and name.is_letter()
+                letter = if shift then name else name.upper()
+        else if name == "space"
+            letter = " "
+        else if name.starts_with("pad ")
+            letter = name.drop(4)
+        if me.has("ctrl") or me.has("alt") or me.has("super")
+            letter = ""
+        return Key(name, letter, me.has("ctrl"), shift, me.has("alt"), me.has("super"))
+    ## Keys that are held down come again and again.
+    func tick()
+        if my.last != none and hardware.ticks() >= my._repeat_at
+            let k = my.last!
+            k.again = true
+            my.queue.add(Press(k))
+            my._repeat_at = hardware.ticks() + 33
+    func move(dx: int, dy: int)
+        # small steps stay exact, quick ones go further
+        let f = my.speed * (if abs(dx) + abs(dy) > 14 then 1.7 else 1.0)
+        my._part_x += dx * f
+        my._part_y += dy * f
+        let ix = int(my._part_x)
+        let iy = int(my._part_y)
+        my._part_x -= ix
+        my._part_y -= iy
+        me.place(my.x + ix, my.y + iy)
+    func place(x: int, y: int)
+        let nx = clamp(x, 0, my.width - 1)
+        let ny = clamp(y, 0, my.height - 1)
+        if nx != my.x or ny != my.y
+            my.x = nx
+            my.y = ny
+            if my.queue.last() is Move
+                return
+            my.queue.add(Move)
+    func press(buttons: int)
+        for b in 0..2
+            let now = buttons >> b & 1
+            if now != my.buttons >> b & 1
+                my.queue.add(if now == 1 then Down(b) else Up(b))
+        my.buttons = buttons
+    func wheel(steps: int)
+        if steps != 0
+            my.queue.add(Wheel(steps))
+
+let state = State()
+let shifted = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*", "9": "(", "0": ")", "-": "_", "=": "+", "[": "\{", "]": "\}", ";": ":", "'": "\"", "`": "~", "\\": "|", ",": "<", ".": ">", "/": "?"}

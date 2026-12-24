@@ -228,13 +228,18 @@ void mc_start(int argc, char **argv) {
   unbuf = getenv("MCODE_UNBUFFERED") != NULL;
   GC_set_no_dls(1);
   GC_INIT();
+#ifndef GC_THREADS
+  GC_set_free_space_divisor(1); /* the kernel: collect rarely, memory is there */
+#endif
   /* the global variables of the program are always kept */
 #ifdef _WIN32
   { extern char __data_start__[], __data_end__[], __bss_start__[], __bss_end__[]; GC_add_roots(__data_start__, __data_end__); GC_add_roots(__bss_start__, __bss_end__); }
 #else
   { extern char __data_start[], _end[]; GC_add_roots(__data_start, _end); }
 #endif
+#ifdef GC_THREADS
   GC_allow_register_threads();
+#endif
   GC_set_warn_proc(warn_none);
   GC_expand_hp(16 << 20);
 #ifndef _WIN32
@@ -610,6 +615,7 @@ mc_text mc_str_bytes(mc_bytes *b) { char s[40]; int n = sprintf(s, "bytes(%lld)"
 
 /* ------------------------------------------------------------ bytes */
 mc_bytes *mc_bytes_new(i64 n) { if (n < 0) mc_fail(NULL, "a byte count cannot be negative"); mc_bytes *b = MC_NEW(mc_bytes); b->data = mc_alloc_atomic(n ? n : 1); memset(b->data, 0, n); b->len = b->cap = n; return b; }
+mc_bytes *mc_embedded(const u8 *a, const u8 *e) { mc_bytes *b = mc_bytes_new(e - a); memcpy(b->data, a, e - a); return b; }
 i64 mc_bytes_len(mc_bytes *b) { return b->len; }
 void mc_bytes_add(mc_bytes *b, i64 v) { if (b->len >= b->cap) { i64 c = b->cap < 16 ? 32 : b->cap * 2; u8 *d = mc_alloc_atomic(c); memcpy(d, b->data, b->len); b->data = d; b->cap = c; } b->data[b->len++] = (u8)v; }
 void mc_bytes_extend(mc_bytes *b, mc_bytes *o) { i64 n = o->len; if (b->len + n > b->cap) { i64 c = (b->len + n) * 2; u8 *d = mc_alloc_atomic(c); memcpy(d, b->data, b->len); b->data = d; b->cap = c; } memmove(b->data + b->len, o->data, n); b->len += n; }

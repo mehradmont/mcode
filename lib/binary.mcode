@@ -1,0 +1,33 @@
+## Numbers and texts inside bytes: for file formats, devices and network packets
+
+extend bytes
+    ## A number inside the bytes, lowest byte first.
+    extern func number(at: int, size: int) -> int = "by_get"
+    extern func set_number(at: int, value: int, size: int) = "by_put"
+    func u8(at: int) -> int = me.number(at, 1)
+    func u16(at: int) -> int = me.number(at, 2)
+    func u32(at: int) -> int = me.number(at, 4)
+    func u64(at: int) -> int = me.number(at, 8)
+    ## Copies a part of other bytes into these bytes.
+    extern func copy_from(at: int, other: bytes, start: int, count: int) = "by_copy"
+    extern func fill(at: int, count: int, value: int) = "by_fill"
+    ## The sum of 16-bit numbers that network packets are checked with.
+    extern func sum16(at: int, count: int, start: int) -> int = "by_sum16"
+    ## The text between two positions, without the zeros and spaces at its end.
+    func text_at(at: int, count: int) -> text
+        var n = count
+        while n > 0 and (me[at + n - 1] == 0 or me[at + n - 1] == 32)
+            n -= 1
+        return text(me.slice(at, at + n))
+    ## The same with the highest byte first, as in network packets.
+    func big(at: int, size: int) -> int
+        var n = 0
+        for i in 0..<size
+            n = n << 8 | me[at + i]
+        return n
+    func set_big(at: int, value: int, size: int)
+        for i in 0..<size
+            me[at + i] = value >> (8 * (size - 1 - i)) & 255
+    func set_text(at: int, value: text)
+        let b = bytes(value)
+        me.copy_from(at, b, 0, b.length())

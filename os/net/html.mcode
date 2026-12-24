@@ -1,0 +1,212 @@
+## Reads HTML into a tree
+let _void = {"br", "img", "input", "hr", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr", "param"}
+let _blocks = {"address", "article", "aside", "blockquote", "center", "details", "dialog", "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "summary", "table", "ul", "tr", "td", "th", "tbody", "thead", "tfoot", "caption", "body", "html"}
+let _names = {"amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "copy": "©", "reg": "®", "trade": "™", "mdash": "—", "ndash": "–", "hellip": "…", "laquo": "«", "raquo": "»", "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "bull": "•", "middot": "·", "times": "×", "divide": "÷", "deg": "°", "euro": "€", "pound": "£", "yen": "¥", "sect": "§", "para": "¶", "larr": "←", "uarr": "↑", "rarr": "→", "darr": "↓", "zwnj": "\u{200c}", "zwj": "\u{200d}", "shy": "", "ensp": " ", "emsp": " ", "thinsp": " ", "eacute": "é", "egrave": "è", "agrave": "à", "aacute": "á", "ouml": "ö", "uuml": "ü", "auml": "ä", "Ouml": "Ö", "Uuml": "Ü", "Auml": "Ä", "szlig": "ß", "ccedil": "ç", "ntilde": "ñ", "frac12": "½", "check": "✓", "minus": "−", "lrm": "", "rlm": ""}
+
+type Node
+    tag: text # "" for text
+    value: text = ""
+    marks: {text: text} = {}
+    kids: [Node] = []
+    func get(name: text) -> text = my.marks.get(name) or ""
+    func is_block() -> bool = my.tag in _blocks
+    ## All parts with one of these tags.
+    func all(tags: {text}, out: [Node])
+        for k in my.kids
+            if k.tag in tags
+                out.add(k)
+            k.all(tags, out)
+    func plain() -> text = if my.tag == "" then my.value else my.kids.map(k -> k.plain()).join("")
+    func length() -> int = if my.tag == "" then my.value.length() else my.kids.map(k -> k.length()).sum()
+
+func decode(t: text) -> text
+    if "&" not in t
+        return t
+    let parts = t.split("&")
+    var out = parts[0]
+    for p in parts.drop(1)
+        let i = p.find(";") or -1
+        if i < 1 or i > 10
+            out += "&" + p
+            continue
+        let n = p.take(i)
+        if n[0] == "#"
+            let k = (if n.length() > 1 and n[1].lower() == "x" then "0x" + n.drop(2) else n.drop(1)).to_int() or 0
+            out += (if k == 160 then " " else if k < 32 or k > 0x10ffff or (k >= 0xd800 and k < 0xe000) then "" else char(k)) + p.drop(i + 1)
+        else if n in _names
+            out += _names[n] + p.drop(i + 1)
+        else
+            out += "&" + p
+    return out
+
+func parse(source: text) -> Node
+    let root = Node("html")
+    let stack = [root]
+    let s = source
+    let low = source.lower()
+    let n = s.length()
+    # positions are found with one pass over the pieces between '<'
+    let parts = s.split("<")
+    func top() -> Node = stack[-1]
+    func add_text(t: text)
+        if t != ""
+            top().kids.add(Node("", decode(t)))
+    add_text(parts[0])
+    var i = 1
+    while i < parts.length()
+        var p = parts[i]
+        i += 1
+        if p.starts_with("!--")
+            while "-->" not in p and i < parts.length()
+                p += "<" + parts[i]
+                i += 1
+            add_text(p.after("-->"))
+            continue
+        if p == "" or not (p[0].is_letter() or p[0] == "/" or p[0] == "!" or p[0] == "?")
+            add_text("<" + p)
+            continue
+        # quotes may hide a '>' or '<'
+        var end = _tag_end(p)
+        while end < 0 and i < parts.length()
+            p += "<" + parts[i]
+            i += 1
+            end = _tag_end(p)
+        if end < 0
+            break
+        let head = p.take(end)
+        let rest = p.drop(end + 1)
+        if head[0] == "!" or head[0] == "?"
+            add_text(rest)
+            continue
+        if head[0] == "/"
+            let name = head.drop(1).trim().lower().before(" ")
+            let at = _last(stack, name)
+            if at > 0
+                while stack.length() > at
+                    stack.pop()
+            else if name == "p"
+                top().kids.add(Node("p"))
+            else if name == "br"
+                top().kids.add(Node("br"))
+            add_text(rest)
+            continue
+        let (name, marks) = _head(head)
+        # what a new part ends by itself
+        if name in _blocks and top().tag == "p"
+            stack.pop()
+        match name
+            "li" -> _close(stack, {"li"}, {"ul", "ol"})
+            "dt", "dd" -> _close(stack, {"dt", "dd"}, {"dl"})
+            "tr" -> _close(stack, {"tr"}, {"table"})
+            "td", "th" -> _close(stack, {"td", "th"}, {"tr", "table"})
+            "thead", "tbody", "tfoot" -> _close(stack, {"thead", "tbody", "tfoot"}, {"table"})
+            "option" -> _close(stack, {"option"}, {"select"})
+            "a" -> _close(stack, {"a"}, {"td", "th", "li", "div", "p"})
+            else -> pass
+        let node = Node(name, "", marks)
+        if name in ["html", "body"]
+            for k, v in marks
+                root.marks[k] = v
+            if name == "html"
+                add_text(rest)
+                continue
+        top().kids.add(node)
+        if name in ["script", "style", "textarea", "title", "svg", "math", "template"]
+            # their content is not HTML
+            var inner = rest
+            while "</" + name not in inner.lower() and i < parts.length()
+                let q = parts[i]
+                i += 1
+                if q.lower().starts_with("/" + name)
+                    inner += "</" + name + q.drop(name.length() + 1)
+                    break
+                inner += "<" + q
+            let cut = inner.lower().find("</" + name) or inner.length()
+            if name == "textarea" or name == "title"
+                node.kids.add(Node("", decode(inner.take(cut))))
+            else if name == "style"
+                node.value = inner.take(cut)
+            add_text(inner.drop(cut).after(">"))
+            continue
+        if name not in _void and not head.ends_with("/")
+            if stack.length() < 200
+                stack.add(node)
+        add_text(rest)
+    return root
+func _tag_end(p: text) -> int
+    let first = p.find(">") or -1
+    if first < 0 or ("\"" not in p.take(first) and "'" not in p.take(first))
+        return first
+    var q = ""
+    var after_equal = false
+    for (i, c) in p.chars().indexed()
+        if q != ""
+            if c == q
+                q = ""
+        else if c == ">"
+            return i
+        else if (c == "\"" or c == "'") and after_equal
+            q = c
+        after_equal = c == "=" or (after_equal and c == " ")
+    return -1
+func _last(stack: [Node], name: text) -> int
+    var i = stack.length() - 1
+    while i > 0
+        if stack[i].tag == name
+            return i
+        if stack[i].tag == "table" and name != "table" and name not in ["body", "html"]
+            return -1
+        i -= 1
+    return -1
+func _close(stack: [Node], names: {text}, walls: {text})
+    var i = stack.length() - 1
+    while i > 0
+        if stack[i].tag in walls
+            return
+        if stack[i].tag in names
+            while stack.length() > i
+                stack.pop()
+            return
+        i -= 1
+func _head(h: text) -> (text, {text: text})
+    let marks: {text: text} = {}
+    var i = 0
+    let n = h.length()
+    while i < n and h[i] not in " \t\n\r/"
+        i += 1
+    let name = h.take(i).lower()
+    if i == n
+        return (name, marks)
+    let c = h.chars()
+    while i < n
+        while i < n and c[i] in " \t\n\r/"
+            i += 1
+        let a = i
+        while i < n and c[i] not in " \t\n\r=/"
+            i += 1
+        let key = h.slice(a, i).lower()
+        while i < n and c[i] in " \t\n\r"
+            i += 1
+        var value = ""
+        if i < n and c[i] == "="
+            i += 1
+            while i < n and c[i] in " \t\n\r"
+                i += 1
+            if i < n and (c[i] == "\"" or c[i] == "'")
+                let q = c[i]
+                let b = i + 1
+                i += 1
+                while i < n and c[i] != q
+                    i += 1
+                value = h.slice(b, i)
+                i += 1
+            else
+                let b = i
+                while i < n and c[i] not in " \t\n\r"
+                    i += 1
+                value = h.slice(b, i)
+        if key != "" and key not in marks
+            marks[key] = decode(value)
+        else if key == ""
+            i += 1
+    return (name, marks)

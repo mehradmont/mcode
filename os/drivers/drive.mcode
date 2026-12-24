@@ -1,0 +1,21 @@
+## What every kind of disk can do
+use binary
+
+interface Drive
+    func name() -> text
+    ## The size in pieces of 512 bytes.
+    func sectors() -> int
+    func read(at: int, count: int) -> bytes
+    func write(at: int, data: bytes)
+    ## Makes sure that everything is really stored.
+    func flush()
+
+## A disk in memory, for tests.
+type Memory(data: bytes)
+    func name() -> text = "Memory"
+    func sectors() -> int = my.data.length() // 512
+    func read(at: int, count: int) -> bytes = my.data.slice(at * 512, (at + count) * 512)
+    func write(at: int, data: bytes)
+        my.data.copy_from(at * 512, data, 0, data.length())
+    func flush()
+        pass
